@@ -15,7 +15,35 @@ from openai import APIConnectionError, APIStatusError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _01_config import MODELS
-from _02_src._04_llm_client import parse_rent, predict_rent, predict_rent_with_retry
+from _02_src._04_llm_client import StreamInterruptedError, parse_rent, predict_rent, predict_rent_with_retry, request_completion
+
+
+def chunk(content=None, finish=None, usage=None, reasoning=None, *, no_choices=False):
+    return SimpleNamespace(
+        id="mock-response", model="mock-returned-model", usage=usage,
+        choices=[] if no_choices else [SimpleNamespace(
+            index=0, finish_reason=finish,
+            delta=SimpleNamespace(content=content, reasoning_content=reasoning),
+        )],
+    )
+
+
+class FakeStream:
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        self.closed = True
+
+    async def __aiter__(self):
+        for item in self.chunks:
+            if isinstance(item, Exception):
+                raise item
+            yield item
 
 
 class TestLLMClient(unittest.IsolatedAsyncioTestCase):
@@ -30,8 +58,9 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
                     parse_rent(value)
 
     async def test_independent_request(self):
-        create = AsyncMock(return_value=SimpleNamespace(choices=[
-            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="3500"))
+        create = AsyncMock(return_value=FakeStream([
+            chunk(reasoning="不应混入正文的123"), chunk("35"), chunk("00", "stop"),
+            chunk(usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5), no_choices=True),
         ]))
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         model = {"model": "mock-model", "request_options": {}}
@@ -39,6 +68,7 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
         create.assert_awaited_once_with(
             model="mock-model",
             messages=[{"role": "user", "content": "测试提示词"}],
+            stream=True, stream_options={"include_usage": True},
         )
 
     async def test_all_configured_models(self):
@@ -47,10 +77,8 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({model["name"] for model in MODELS}), 5)
         for model in MODELS:
             with self.subTest(model=model["name"]):
-                create = AsyncMock(return_value=SimpleNamespace(choices=[
-                    SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
-                        content="3500", reasoning_content="内部推理文本"
-                    ))
+                create = AsyncMock(return_value=FakeStream([
+                    chunk(reasoning="内部推理文本"), chunk("3500", "stop"),
                 ]))
                 client = SimpleNamespace(chat=SimpleNamespace(
                     completions=SimpleNamespace(create=create)
@@ -59,7 +87,8 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
                 create.assert_awaited_once_with(
                     model=model["model"],
                     messages=[{"role": "user", "content": "测试提示词"}],
-                    **model["request_options"],
+                    **{**model["request_options"], "stream": True,
+                       "stream_options": {"include_usage": True}},
                 )
 
     async def test_retry_connection_error(self):
@@ -94,12 +123,50 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
                 sleep.assert_not_awaited()
 
     async def test_truncated_response(self):
-        create = AsyncMock(return_value=SimpleNamespace(choices=[
-            SimpleNamespace(finish_reason="length", message=SimpleNamespace(content="35"))
-        ]))
+        create = AsyncMock(return_value=FakeStream([chunk("35", "length")]))
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         with self.assertRaises(ValueError):
             await predict_rent(client, {"model": "mock-model"}, "测试提示词")
+
+
+    async def test_stream_usage_and_metadata(self):
+        usage = SimpleNamespace(prompt_tokens=18, completion_tokens=20)
+        stream = FakeStream([chunk("3500", "stop"), chunk(usage=usage, no_choices=True)])
+        create = AsyncMock(return_value=stream)
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        result = await request_completion(client, {"model": "mock"}, "test")
+        self.assertEqual(result.id, "mock-response")
+        self.assertEqual(result.model, "mock-returned-model")
+        self.assertIs(result.usage, usage)
+        self.assertTrue(stream.closed)
+
+    async def test_stream_missing_finish_retries_without_partial_value(self):
+        partial = FakeStream([chunk("35")])
+        full = FakeStream([chunk("4800", "stop")])
+        create = AsyncMock(side_effect=[partial, full])
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        with patch("_02_src._04_llm_client.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await predict_rent_with_retry(client, {"model": "mock"}, "test"), 4800)
+        self.assertEqual(create.await_count, 2)
+        self.assertTrue(partial.closed and full.closed)
+
+    async def test_stream_read_timeout_retries(self):
+        partial = FakeStream([chunk("35"), httpx.ReadTimeout("timeout")])
+        full = FakeStream([chunk("4800", "stop")])
+        create = AsyncMock(side_effect=[partial, full])
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        with patch("_02_src._04_llm_client.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await predict_rent_with_retry(client, {"model": "mock"}, "test"), 4800)
+        self.assertEqual(create.await_count, 2)
+
+    async def test_stream_tail_timeout_after_stop_does_not_retry(self):
+        stream = FakeStream([chunk("3500", "stop"), httpx.ReadTimeout("timeout")])
+        create = AsyncMock(return_value=stream)
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        result = await predict_rent_with_retry(client, {"model": "mock"}, "test", return_completion=True)
+        self.assertEqual(result.choices[0].message.content, "3500")
+        self.assertIsNone(result.usage)
+        self.assertEqual(create.await_count, 1)
 
 
 if __name__ == "__main__":

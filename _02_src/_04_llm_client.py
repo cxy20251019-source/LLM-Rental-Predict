@@ -3,6 +3,12 @@ import asyncio
 import math
 import os
 import re
+from types import SimpleNamespace
+
+try:
+    import httpx2 as httpx
+except ModuleNotFoundError:
+    import httpx
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
@@ -42,12 +48,63 @@ def parse_rent(response: str | None) -> float:
     return rent
 
 
+class StreamInterruptedError(RuntimeError):
+    """流式响应在收到结束状态前中断，可以重试。"""
+
+
 async def request_completion(client: AsyncOpenAI, model_config: dict, prompt: str):
-    """一条 Prompt 对应一次独立请求，不携带之前的对话历史。"""
-    return await client.chat.completions.create(
+    """独立流式请求；拼接正文并保留结束状态、响应 ID 和最终用量。"""
+    options = dict(model_config.get("request_options", {}))
+    options["stream"] = True
+    options["stream_options"] = {
+        **(options.get("stream_options") or {}),
+        "include_usage": True,
+    }
+    stream = await client.chat.completions.create(
         model=model_config["model"],
         messages=[{"role": "user", "content": prompt}],
-        **model_config.get("request_options", {}),
+        **options,
+    )
+    parts = []
+    finish_reason = None
+    response_id = None
+    returned_model = None
+    usage = None
+    try:
+        async with stream:
+            async for chunk in stream:
+                response_id = getattr(chunk, "id", None) or response_id
+                returned_model = getattr(chunk, "model", None) or returned_model
+                if getattr(chunk, "usage", None) is not None:
+                    usage = chunk.usage
+                # 最终用量块可不含 choices；不把 reasoning_content 混入正文。
+                for choice in (getattr(chunk, "choices", None) or []):
+                    if getattr(choice, "index", 0) != 0:
+                        continue
+                    content = getattr(getattr(choice, "delta", None), "content", None)
+                    if content is not None:
+                        parts.append(content)
+                    if getattr(choice, "finish_reason", None) is not None:
+                        finish_reason = choice.finish_reason
+    except (httpx.TransportError, APIConnectionError) as exc:
+        # SDK 创建请求时会转换连接异常，但流迭代期间可能直接抛出 HTTPX 异常。
+        if finish_reason != "stop":
+            raise StreamInterruptedError(f"流式响应中断：{type(exc).__name__}") from exc
+        # 已收到明确的正常结束状态，仅末尾用量块可能丢失。
+        # 不重复调用已完成的请求，也不伪造 Token 数。
+        print(f"流式正文已结束，但尾部连接中断：{type(exc).__name__}", flush=True)
+    if finish_reason is None:
+        raise StreamInterruptedError("流结束但未收到 finish_reason，拒绝使用部分预测值")
+    if usage is None:
+        print(f"{model_config['model']} 流式响应未返回 Token 用量，相关字段留空", flush=True)
+    return SimpleNamespace(
+        id=response_id,
+        model=returned_model,
+        usage=usage,
+        choices=[SimpleNamespace(
+            finish_reason=finish_reason,
+            message=SimpleNamespace(content="".join(parts)),
+        )],
     )
 
 
@@ -55,7 +112,7 @@ def parse_completion(response) -> float:
     if not response.choices:
         raise ValueError("模型未返回候选结果")
     choice = response.choices[0]
-    if choice.finish_reason in ("length", "content_filter"):
+    if choice.finish_reason != "stop":
         raise ValueError("模型输出未完整生成")
     return parse_rent(choice.message.content)
 
@@ -75,8 +132,8 @@ async def predict_rent_with_retry(
     for attempt in range(max_retries + 1):
         try:
             return await call(client, model_config, prompt)
-        except (APIConnectionError, APIStatusError) as exc:
-            retryable = isinstance(exc, APIConnectionError) or (
+        except (APIConnectionError, APIStatusError, StreamInterruptedError) as exc:
+            retryable = isinstance(exc, (APIConnectionError, StreamInterruptedError)) or (
                 isinstance(exc, APIStatusError)
                 and (exc.status_code in (408, 429) or 500 <= exc.status_code < 600)
             )
