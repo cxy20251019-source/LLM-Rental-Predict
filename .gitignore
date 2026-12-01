@@ -24,3 +24,5 @@ venv/
 /_04_results/**/*.sqlite3*
 /_04_results/**/tmp*.xlsx
 /_05_tests/test_result/**/*.sqlite3*
+
+/_04_results/**/*.recovered.xlsx
