@@ -1,7 +1,9 @@
 """按城市、策略和 shots 保存预测 Excel，支持单写入者与断点续跑。"""
+import json
 import math
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -15,6 +17,12 @@ from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN
 
 TRUE_RENT_COLUMN = "真实租金"
 PROMPT_COLUMN = "提示词"
+ATTEMPTS_SHEET = "attempts"
+ATTEMPT_HEADERS = (
+    ID_COLUMN, "模型", "请求模型 ID", "配置指纹", "预测租金", "状态",
+    "返回模型 ID", "响应 ID", "结束原因", "输入 Token", "缓存命中 Token",
+    "输出 Token", "推理 Token", "UTC 时间",
+)
 
 
 def result_path(city, shots=0, strategy=None, split="test", results_dir=RESULTS_DIR, *, test_layout=False):
@@ -57,9 +65,10 @@ class ResultWriter:
     """一个结果文件只由一个实例负责写入；不在多个进程中并发保存。"""
 
     def __init__(self, city, data: pd.DataFrame, shots=0, strategy=None,
-                 split="test", results_dir=RESULTS_DIR, *, test_layout=False, prompts=None):
+                 split="test", results_dir=RESULTS_DIR, *, test_layout=False, prompts=None,
+                 model_names=None):
         self.path = result_path(city, shots, strategy, split, results_dir, test_layout=test_layout)
-        self.model_names = tuple(model["name"] for model in MODELS)
+        self.model_names = tuple(model["name"] for model in MODELS) if model_names is None else tuple(model_names)
         base_headers = (ID_COLUMN, TRUE_RENT_COLUMN, *self.model_names)
         self.headers = (*base_headers, PROMPT_COLUMN) if prompts is not None else base_headers
         if not self.model_names or len(set(self.headers)) != len(self.headers):
@@ -92,6 +101,8 @@ class ResultWriter:
             self.workbook = load_workbook(self.path)
             self.sheet = self.workbook.active
             old_headers = tuple(cell.value for cell in self.sheet[1])
+            if CITY_DIRS.get(city, city) == "Shanghai" and shots == 0:
+                old_headers = self._update_shanghai_model_headers(old_headers, base_headers)
             migrate_prompts = prompts is not None and old_headers == base_headers
             if old_headers != self.headers and not migrate_prompts:
                 raise ValueError("已有结果表的列名与当前模型配置不一致")
@@ -148,6 +159,32 @@ class ResultWriter:
             self._dirty = True
         self.save()
 
+    def _update_shanghai_model_headers(self, old_headers, base_headers):
+        """更新旧模型空列；旧模型有预测时停止，防止改名后混入实验。"""
+        current = tuple(model["name"] for model in MODELS)
+        if self.model_names != current:
+            return old_headers
+        retired = {"GLM-5.3": "GLM-5.3-Flash", "Qwen3.8-Max": "Qwen3.8-Flash", "Hy4": "Hy4-Flash"}
+        legacy = (*base_headers[:2], *(retired.get(name, name) for name in current))
+        suffix = (PROMPT_COLUMN,) if old_headers[-1:] == (PROMPT_COLUMN,) else ()
+        extra = ("Llama-3.3-70B-Instruct",)
+        if old_headers not in (legacy + suffix, legacy + extra + suffix):
+            return old_headers
+        changed = [i for i, name in enumerate(old_headers, 1)
+                   if name in retired.values() or name in extra]
+        for row in self.sheet.iter_rows(min_row=2):
+            if any(row[i - 1].value is not None for i in changed):
+                raise ValueError("上海旧结果表含已退役模型的预测，请先归档该表，以免混用模型版本")
+        if old_headers == legacy + extra + suffix:
+            self.sheet.delete_cols(len(base_headers) + 1)
+            if suffix:
+                column = self.sheet.cell(1, len(base_headers) + 1).column_letter
+                self.sheet.column_dimensions[column].width = 65
+        for column, name in enumerate(base_headers, 1):
+            self.sheet.cell(1, column).value = name
+        self._dirty = True
+        return base_headers + suffix
+
     def pending_ids(self, model_name):
         """返回指定模型尚未写入预测值的房源编号。"""
         if model_name not in self.model_names:
@@ -176,6 +213,50 @@ class ResultWriter:
         if save:
             self.save()
         return True
+
+    def check_run_config(self, model_name, config_id):
+        """同一模型的成功预测须使用相同的 API 端点与参数。"""
+        if ATTEMPTS_SHEET not in self.workbook.sheetnames:
+            return
+        sheet = self.workbook[ATTEMPTS_SHEET]
+        for _, name, _, saved_config, rent in sheet.iter_rows(min_row=2, max_col=5, values_only=True):
+            if name == model_name and rent is not None and saved_config != config_id:
+                raise ValueError(f"{model_name} 的 API 端点或参数已变化，请核对原配置后再续跑")
+
+    def write_attempt(self, house_id, model, config_id, *, status, rent=None, response=None):
+        """将原始输出、用量和有效预测一起保存，失败时保留空白预测。"""
+        choice = response.choices[0] if response is not None and response.choices else None
+        usage = getattr(response, "usage", None)
+        if rent is not None:
+            self.write_prediction(house_id, model["name"], rent, save=False)
+        if ATTEMPTS_SHEET not in self.workbook.sheetnames:
+            sheet = self.workbook.create_sheet(ATTEMPTS_SHEET)
+            sheet.append(ATTEMPT_HEADERS)
+            sheet.freeze_panes = "C2"
+        else:
+            sheet = self.workbook[ATTEMPTS_SHEET]
+        sheet.append((
+            house_id, model["name"], model["model"], config_id, rent, status,
+            getattr(response, "model", None), getattr(response, "id", None),
+            getattr(choice, "finish_reason", None),
+            getattr(usage, "prompt_tokens", None),
+            getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None),
+            getattr(usage, "completion_tokens", None),
+            getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None),
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        ))
+        if response is not None:
+            # JSON 保留换行和控制字符。长回复分列，避免 Excel 截断原文。
+            content = json.dumps(choice.message.content if choice else None, ensure_ascii=True)
+            for part, start in enumerate(range(0, len(content), 30000), 1):
+                column = len(ATTEMPT_HEADERS) + part
+                sheet.cell(1, column).value = f"原始输出 JSON（第 {part} 段）"
+                sheet.cell(sheet.max_row, column, content[start:start + 30000])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+        self._dirty = True
+        self.save()
 
     def save(self):
         """先写同目录临时文件，再原子替换，避免保存中断破坏旧结果。"""

@@ -10,19 +10,21 @@ from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from _01_config import ROOT, LLM_TIMEOUT, MAX_RETRIES, RETRY_BASE_DELAY
 
 
-def create_client(model_config: dict) -> AsyncOpenAI:
+def create_client(model_config: dict, *, timeout_seconds=None) -> AsyncOpenAI:
     """读取本地密钥，为指定模型创建可复用的异步客户端。"""
     load_dotenv(ROOT / ".env")
     api_key = os.getenv(model_config["api_key_env"], "").strip()
-    base_url = os.getenv(model_config["base_url_env"], "").strip()
-    if not api_key or not base_url:
-        raise ValueError(f"模型 {model_config['name']} 的 API 密钥或 Base URL 未配置")
+    base_url = os.getenv(model_config["base_url_env"], "").strip() or model_config.get("base_url")
+    if not api_key:
+        raise ValueError(f"请在本地 .env 或环境变量中配置 {model_config['api_key_env']}")
+    if not base_url:
+        raise ValueError(f"请配置 {model_config['base_url_env']}")
 
     # 禁用 SDK 自动重试，由 predict_rent_with_retry 统一控制重试次数。
     return AsyncOpenAI(
         api_key=api_key,
         base_url=base_url,
-        timeout=LLM_TIMEOUT,
+        timeout=LLM_TIMEOUT if timeout_seconds is None else timeout_seconds,
         max_retries=0,
     )
 
@@ -40,13 +42,16 @@ def parse_rent(response: str | None) -> float:
     return rent
 
 
-async def predict_rent(client: AsyncOpenAI, model_config: dict, prompt: str) -> float:
+async def request_completion(client: AsyncOpenAI, model_config: dict, prompt: str):
     """一条 Prompt 对应一次独立请求，不携带之前的对话历史。"""
-    response = await client.chat.completions.create(
+    return await client.chat.completions.create(
         model=model_config["model"],
         messages=[{"role": "user", "content": prompt}],
         **model_config.get("request_options", {}),
     )
+
+
+def parse_completion(response) -> float:
     if not response.choices:
         raise ValueError("模型未返回候选结果")
     choice = response.choices[0]
@@ -55,16 +60,21 @@ async def predict_rent(client: AsyncOpenAI, model_config: dict, prompt: str) -> 
     return parse_rent(choice.message.content)
 
 
+async def predict_rent(client: AsyncOpenAI, model_config: dict, prompt: str) -> float:
+    return parse_completion(await request_completion(client, model_config, prompt))
+
+
 async def predict_rent_with_retry(
     client: AsyncOpenAI, model_config: dict, prompt: str,
-    *, max_retries: int = MAX_RETRIES,
-) -> float:
+    *, max_retries: int = MAX_RETRIES, return_completion: bool = False,
+):
     """对临时网络/API错误重试；输出格式错误及永久性错误直接抛出。"""
     if max_retries < 0:
         raise ValueError("重试次数不能为负数")
+    call = request_completion if return_completion else predict_rent
     for attempt in range(max_retries + 1):
         try:
-            return await predict_rent(client, model_config, prompt)
+            return await call(client, model_config, prompt)
         except (APIConnectionError, APIStatusError) as exc:
             retryable = isinstance(exc, APIConnectionError) or (
                 isinstance(exc, APIStatusError)

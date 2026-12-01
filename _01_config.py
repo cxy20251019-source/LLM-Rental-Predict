@@ -13,7 +13,7 @@ DATASET = "test"
 SHOTS = (0, 1, 5, 10, 20)
 STRATEGIES = ("random", "similarity")
 
-# 五个模型家族的官方 OpenAI-compatible API 配置。
+# 五个原有模型家族的 OpenAI-compatible API 配置。
 # 每个模型可单独设置推理参数；暂时保留各厂商默认值，正式实验前统一确认。
 # 配置本身不发送请求；本地 .env 中填写密钥和接口地址。
 MODELS = (
@@ -22,13 +22,15 @@ MODELS = (
         "model": "gpt-5.6-sol",
         "api_key_env": "OPENAI_API_KEY",
         "base_url_env": "OPENAI_BASE_URL",
+        "base_url": "https://api.openai.com/v1",
         "request_options": {},
     },
     {
-        "name": "GLM-5.3-Flash",
-        "model": "glm-5.3-flash",
+        "name": "GLM-5.3",
+        "model": "glm-5.3",
         "api_key_env": "GLM_API_KEY",
         "base_url_env": "GLM_BASE_URL",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "request_options": {},
     },
     {
@@ -36,23 +38,34 @@ MODELS = (
         "model": "deepseek-flash",
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url_env": "DEEPSEEK_BASE_URL",
+        "base_url": "https://api.deepseek.com",
         "request_options": {},
     },
     {
-        "name": "Qwen3.8-Flash",
-        "model": "qwen3.8-flash",
+        "name": "Qwen3.8-Max",
+        "model": "qwen3.8-max",
         "api_key_env": "QWEN_API_KEY",
         "base_url_env": "QWEN_BASE_URL",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "request_options": {},
     },
     {
-        "name": "Hy4-Flash",
-        "model": "hy4-flash",
+        "name": "Hy4",
+        "model": "hy4",
         "api_key_env": "HUNYUAN_API_KEY",
         "base_url_env": "HUNYUAN_BASE_URL",
+        "base_url": "https://tokenhub.tencentmaas.com/v1",
         "request_options": {},
     },
 )
+
+SHANGHAI_MODELS = {
+    "gpt": MODELS[0],
+    "glm": MODELS[1],
+    "deepseek": MODELS[2],
+    "qwen": MODELS[3],
+    "hunyuan": MODELS[4],
+}
 LLM_TIMEOUT = 60.0  # 单次 API 请求超时（秒）
 RANDOM_SEED = 42
 CONCURRENCY = 5

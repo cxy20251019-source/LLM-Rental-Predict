@@ -3,4 +3,5 @@ openpyxl
 numpy
 matplotlib
 python-dotenv
-openai>=1.0
+openai==3.60.0
+scikit-learn==1.9.1
