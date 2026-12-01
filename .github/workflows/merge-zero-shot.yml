@@ -1,0 +1,28 @@
+name: Consolidate zero-shot results
+on:
+  push:
+    branches: [main]
+    paths:
+      - '_02_src/_08_merge_results.py'
+      - '.github/workflows/merge-zero-shot.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python _02_src/_08_merge_results.py
+      - name: Commit consolidated workbook
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add _04_results/summary/zero_shot_all_cities.xlsx
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Consolidate verified three-city zero-shot predictions"
+          git push origin HEAD:main
