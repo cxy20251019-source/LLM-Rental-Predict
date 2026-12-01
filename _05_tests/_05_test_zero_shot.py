@@ -1,6 +1,8 @@
 """离线验证正式 zero-shot 的三集边界与断点续跑。"""
 
+import asyncio
 import sys
+from collections import Counter
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -48,6 +50,54 @@ def _create_fixture(path):
 
 
 class TestZeroShot(unittest.IsolatedAsyncioTestCase):
+    async def test_each_model_has_independent_concurrency(self):
+        # 五模型各五条房源必须同时进入模拟请求，旧全局限流会超时。
+        with TemporaryDirectory() as directory:
+            results = Path(directory) / "results"
+            ids = [f"synthetic-{i}" for i in range(5)]
+            data = pd.DataFrame({"房源编号": ids, "租金": [2500] * len(ids)})
+            prompts = {house_id: f"虚构房源 {house_id}" for house_id in ids}
+            active = Counter()
+            peak = Counter()
+            total_peak = 0
+            release = asyncio.Event()
+
+            async def predict(client, model, prompt, **kwargs):
+                nonlocal total_peak
+                name = model["name"]
+                active[name] += 1
+                peak[name] = max(peak[name], active[name])
+                total_peak = max(total_peak, sum(active.values()))
+                if sum(active.values()) == len(MODELS) * 5:
+                    release.set()
+                try:
+                    await release.wait()
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="3500"))],
+                        usage=None, model=model["model"], id=None,
+                    )
+                finally:
+                    active[name] -= 1
+
+            with (
+                patch.object(zero_shot, "create_client", side_effect=lambda model: MagicMock(base_url=model["base_url"])),
+                patch.object(zero_shot, "predict_rent_with_retry", side_effect=predict) as mock_predict,
+                redirect_stdout(StringIO()),
+            ):
+                self.assertTrue(await asyncio.wait_for(zero_shot.run_prepared_zero_shot(
+                    {"北京": (data, prompts)}, MODELS, results_dir=results, concurrency=5,
+                ), timeout=10))
+            self.assertEqual(total_peak, 25)
+            self.assertEqual(dict(peak), {model["name"]: 5 for model in MODELS})
+            self.assertEqual(mock_predict.await_count, 25)
+            book = load_workbook(results / "predictions" / "Beijing" / "0_shot.xlsx", read_only=True)
+            try:
+                self.assertEqual(book["attempts"].max_row, 26)
+                for row in list(book["predictions"].values)[1:]:
+                    self.assertEqual(row[2:7], (3500,) * 5)
+            finally:
+                book.close()
+
     async def test_only_selected_cities_and_models_fill_blank_predictions(self):
         with TemporaryDirectory() as directory:
             dataset = Path(directory) / "splits.xlsx"

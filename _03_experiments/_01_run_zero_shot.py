@@ -85,9 +85,11 @@ def _record_failure(log_path, model_name, stage, status, *, city=None, house_id=
         log.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-async def _run_model(model, city_runs, slots, log_path, *, batch_size, limit,
+async def _run_model(model, city_runs, log_path, *, batch_size, limit,
                      max_retries, timeout_seconds, pause_output_tokens):
     name = model["name"]
+    # 每个模型独享并发额度，不与其他厂商竞争。
+    slots = asyncio.Semaphore(batch_size)
     pending = [(city, writer, prompts, writer.pending_ids(name)[:limit])
                for city, (writer, prompts) in city_runs.items()]
     if not any(ids for _, _, _, ids in pending):
@@ -160,7 +162,7 @@ async def _run_model(model, city_runs, slots, log_path, *, batch_size, limit,
 async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, test_layout=False,
                                  limit=None, concurrency=CONCURRENCY, max_retries=MAX_RETRIES,
                                  pause_output_tokens=None, timeout_seconds=None):
-    """共享执行器：prepared 为城市 -> (DataFrame, prompts)。limit 按城市、模型分别计。"""
+    """共享执行器：prepared 为城市 -> (DataFrame, prompts)。并发按模型独立计，limit 按城市、模型分别计。"""
     models = tuple(models)
     if not prepared or not models:
         raise ValueError("至少选择一个城市和模型")
@@ -168,9 +170,9 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
         raise ValueError("并发数或重试次数超出配置范围")
     if any(value is not None and value <= 0 for value in (limit, pause_output_tokens, timeout_seconds)):
         raise ValueError("limit、Token 阈值和超时必须为正数")
-    slots = asyncio.Semaphore(concurrency)
-    # 多模型共享全局并发额度；单模型也可以并行处理房源。
-    batch_size = max(1, concurrency // len(models))
+    # 每个模型可独立同时预测 concurrency 条房源；所有模型仍在同一个事件循环中写表。
+    batch_size = concurrency
+    print(f"每模型并发上限 {concurrency}，本轮总并发上限 {len(models) * concurrency}", flush=True)
     log_path = None if test_layout else Path(results_dir) / "logs" / "zero_shot_failures.jsonl"
     city_runs = {}
     tasks = []
@@ -184,7 +186,7 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
                 city_runs[city] = writer, prompts
                 print(f"{city} 结果表 {writer.path}", flush=True)
             tasks = [asyncio.create_task(_run_model(
-                model, city_runs, slots, log_path, batch_size=batch_size, limit=limit,
+                model, city_runs, log_path, batch_size=batch_size, limit=limit,
                 max_retries=max_retries, timeout_seconds=timeout_seconds,
                 pause_output_tokens=pause_output_tokens,
             )) for model in models]

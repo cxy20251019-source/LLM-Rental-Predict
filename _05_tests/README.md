@@ -14,7 +14,7 @@
 
 ## 五模型真实 API 联调（会产生费用）
 
-运行 `python _05_tests/_04_generate_test_results.py --all-models --limit 10`，让五个模型并发预测同一批虚构房源的前 10 条。每个模型逐条请求，临时错误最多额外重试一次。文件保存到 `_05_tests/test_result/five_models_10/Beijing/0_shot.xlsx`，重复运行时继续处理空白预测。
+运行 `python _05_tests/_04_generate_test_results.py --all-models --limit 10`，让五个模型并发预测同一批虚构房源的前 10 条。每个模型独立最多同时请求 5 条房源（五模型总计最多 25 条），临时错误最多额外重试一次。文件保存到 `_05_tests/test_result/five_models_10/Beijing/0_shot.xlsx`，重复运行时继续处理空白预测。
 
 ## DeepSeek 结果目录说明
 
