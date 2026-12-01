@@ -10,7 +10,11 @@
 
 联调结果表额外保存完整 `提示词` 列，用于人工核查；正式实验默认列结构不变。
 
-## 结果目录说明
+## 五模型真实 API 联调（会产生费用）
+
+运行 `python _05_tests/_04_generate_test_results.py --all-models --limit 10`，让五个模型并发预测同一批虚构房源的前 10 条。每个模型逐条请求，临时错误最多额外重试一次。文件保存到 `_05_tests/test_result/five_models_10/Beijing/0_shot.xlsx`，重复运行时继续处理空白预测。
+
+## DeepSeek 结果目录说明
 
 运行 `_05_tests/_04_generate_test_results.py` 后，结果保存至 `Beijing/0_shot.xlsx`。仅用于联调，不纳入正式实验或准确性评价。Excel 中的真实租金列实际为虚构测试标签，以保留正式输出结构。各城市目录下直接保存各 shot 的 Excel；few-shot 使用 `random_5_shot.xlsx`、`similarity_5_shot.xlsx` 等文件名区分策略。旧目录不再使用；生成的 Excel 默认不提交 GitHub。
 

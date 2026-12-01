@@ -1,47 +1,96 @@
-"""上海 Zero-shot 实验入口。"""
+"""数据准备与正式实验入口。"""
+
 import argparse
 import asyncio
-import sys
+import shlex
 
-from _01_config import CONCURRENCY, MAX_RETRIES, SHANGHAI_MODELS
-from _03_experiments._01_run_zero_shot import prepare_shanghai, run_shanghai
+from _01_config import CITIES, DATA_PATH, MODELS
+from _02_src._01_data_loader import fix_data
+from _03_experiments._01_run_zero_shot import run_zero_shot
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=SHANGHAI_MODELS, help="选择一个模型")
-    parser.add_argument("--pause-output-tokens", type=int,
-                        help="单条输出超过此值时，在保存后暂停；不限制 API 生成")
-    parser.add_argument("--timeout-seconds", type=int, help="每次 API 请求的客户端等待时间（秒）")
-    parser.add_argument("--concurrency", type=int, choices=range(1, CONCURRENCY + 1), default=1,
-                        help="同时处理的房源数，默认 1")
-    parser.add_argument("--max-retries", type=int, choices=range(MAX_RETRIES + 1), default=MAX_RETRIES,
-                        help="单条请求遇到临时错误时的额外尝试次数；0 表示禁用自动重试")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true", help="离线检查数据和全部 400 条提示词")
-    mode.add_argument("--limit", type=int, choices=range(1, 6), help="联调最多 1–5 条待预测房源")
-    mode.add_argument("--full", action="store_true", help="经确认后预测全部剩余房源，可能产生费用")
-    args = parser.parse_args()
-    if args.pause_output_tokens is not None and args.pause_output_tokens <= 0:
-        parser.error("--pause-output-tokens 必须是正整数")
-    if args.timeout_seconds is not None and args.timeout_seconds <= 0:
-        parser.error("--timeout-seconds 必须是正整数")
-    if not args.check and args.model is None:
-        parser.error("--limit 和 --full 均须指定 --model")
-    try:
-        data, prompts = prepare_shanghai()
-        if args.check:
-            print("上海：训练 1200、验证 400、测试 400 条。编号无重复或跨集重叠。")
-            print(f"离线检查通过：已构建 {len(prompts)} 条 Zero-shot 提示词。")
-            return 0
-        return 0 if asyncio.run(run_shanghai(
-            args.model, data, prompts, limit=args.limit, pause_output_tokens=args.pause_output_tokens,
-            timeout_seconds=args.timeout_seconds,
-            concurrency=args.concurrency, max_retries=args.max_retries,
-        )) else 1
-    except (KeyError, OSError, ValueError) as exc:
-        print(f"实验停止：{exc}", file=sys.stderr)
-        return 1
+def _parse_run_arguments(parser, zero_shot, argv, *, interactive):
+    if interactive:
+        zero_shot.print_help()
+        print("\n在下方输入一整行参数并按回车。直接按回车退出。", flush=True)
+
+    while True:
+        if interactive:
+            try:
+                line = input("运行参数 > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                line = ""
+            if not line:
+                print("\n已结束参数输入。", flush=True)
+                return None
+            try:
+                argv = shlex.split(line)
+            except ValueError:
+                print("参数中的引号未闭合，请重新输入。", flush=True)
+                continue
+
+        try:
+            args = parser.parse_args(argv)
+            if args.command == "zero-shot" and not (args.dry_run or args.models or args.all_models):
+                zero_shot.error("正式预测请用 --models 选择模型，或用 --all-models 全选")
+        except SystemExit:
+            if not interactive:
+                raise
+        else:
+            return args
+
+
+def main(argv: list[str] | None = None, *, zero_shot_only: bool = False) -> int:
+    parser = argparse.ArgumentParser(description="三城房屋月租金预测实验")
+    if zero_shot_only:
+        zero_shot = parser
+        zero_shot.set_defaults(command="zero-shot")
+    else:
+        commands = parser.add_subparsers(dest="command")
+        commands.add_parser("prepare-data", help="生成楼层规范后的 Excel")
+        zero_shot = commands.add_parser("zero-shot", help="对所选城市的测试集运行 zero-shot 预测")
+    model_names_by_alias = {
+        model["api_key_env"].removesuffix("_API_KEY").lower(): model["name"]
+        for model in MODELS
+    }
+    prefix = "" if zero_shot_only else "zero-shot "
+    model_list = "\n".join(f"  {alias:<9} {name}" for alias, name in model_names_by_alias.items())
+    examples = (
+        ("--models qwen --city 北京", "用千问预测北京测试集"),
+        ("--models qwen hunyuan --city 上海 西安", "用千问和混元预测上海、西安"),
+        ("--models qwen --city 北京 --dry-run", "本地预检北京测试集和千问"),
+        ("--all-models --city 北京", "用全部模型预测北京测试集"),
+    )
+    example_list = "\n".join(f"  {prefix + flags:<52} {description}" for flags, description in examples)
+    example_title = "Run 栏参数示例" if zero_shot_only else "PyCharm 运行参数示例"
+    zero_shot.formatter_class = argparse.RawDescriptionHelpFormatter
+    zero_shot.epilog = (
+        f"模型简称与实际模型\n{model_list}\n\n"
+        f"{example_title}\n{example_list}\n\n"
+        "城市用空格分隔，默认北京、上海和西安。"
+        "正式预测读取所选城市的测试集，续跑只补齐所选模型的空白结果。"
+    )
+    zero_shot.add_argument("--city", dest="cities", nargs="+", choices=CITIES, help="选择城市，多项用空格分隔，默认三城")
+    zero_shot.add_argument("--dry-run", action="store_true", help="本地预检所选城市、模型和提示词")
+    selection = zero_shot.add_mutually_exclusive_group()
+    selection.add_argument("--models", nargs="+", choices=model_names_by_alias, help="填写要调用的模型简称，多项用空格分隔")
+    selection.add_argument("--all-models", action="store_true", help="调用全部配置的模型")
+    args = _parse_run_arguments(parser, zero_shot, argv, interactive=zero_shot_only and argv == [])
+    if args is None:
+        return 0
+    if args.command is None:
+        parser.print_help()
+        return 0
+    if args.command == "prepare-data":
+        changes = fix_data()
+        for sheet, count in changes.items():
+            print(f"{sheet} 规范 {count} 条")
+        print(f"已生成 {DATA_PATH}，合计规范 {sum(changes.values())} 条")
+        return 0
+
+    model_names = [model_names_by_alias[alias] for alias in args.models] if args.models else None
+    completed = asyncio.run(run_zero_shot(model_names=model_names, cities=args.cities, dry_run=args.dry_run))
+    return 0 if completed else 1
 
 
 if __name__ == "__main__":

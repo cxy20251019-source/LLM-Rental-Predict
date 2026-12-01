@@ -14,7 +14,7 @@ from _02_src._03_prompt_builder import FACILITIES, build_prompt
 
 def preview_prompts():
     if not DATA_PATH.is_file():
-        raise FileNotFoundError("请先运行根目录的 _02_fix_data.py，生成楼层规范后的 Excel。")
+        raise FileNotFoundError("请在项目根目录运行 python _03_main.py prepare-data，生成楼层规范后的 Excel。")
 
     # 合并三个城市的测试集。
     data = pd.concat(

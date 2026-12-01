@@ -27,7 +27,7 @@ def format_property(row: Mapping, language: str = PROMPT_LANGUAGE) -> str:
     area = re.fullmatch(r"(\d+(?:\.\d+)?)\s*㎡", data["面积"])
     floor = re.fullmatch(r"(地下室|低楼层|中楼层|高楼层)/([1-9]\d*)层", data["楼层"])
     if not area or not floor:
-        raise ValueError("面积或楼层格式不正确，请先运行 _02_fix_data.py")
+        raise ValueError("面积或楼层格式不正确，请先运行 python _03_main.py prepare-data")
 
     layout = re.fullmatch(r"(\d+)室(\d+)厅(\d+)卫", data["房屋类型"])
     shared_layout = re.fullmatch(r"(\d+)居室", data["房屋类型"])

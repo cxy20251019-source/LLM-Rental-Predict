@@ -2,7 +2,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-# 正式实验读取楼层规范后的数据；首次运行前执行 _02_fix_data.py。
+# 用 python _03_main.py prepare-data 生成正式实验读取的楼层规范数据。
 DATA_PATH = ROOT / "_01_data" / "三城数据_楼层规范.xlsx"
 RESULTS_DIR = ROOT / "_04_results"
 

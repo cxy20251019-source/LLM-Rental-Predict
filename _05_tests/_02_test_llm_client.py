@@ -5,7 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import httpx2 as httpx
+try:
+    import httpx2 as httpx
+except ModuleNotFoundError:
+    import httpx
+
 from openai import APIConnectionError, APIStatusError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
