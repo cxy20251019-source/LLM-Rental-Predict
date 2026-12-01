@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from _01_config import MODEL_ALIASES
 from _02_src._01_data_loader import ID_COLUMN
 from _03_experiments._02_run_few_shot import prepare_few_shot
+from _02_src._03_prompt_builder import build_prompt, format_property
 from _05_tests import _07_generate_few_shot_test_results as integration
 import _03_main as main_entry
 
@@ -27,6 +28,38 @@ class TestFewShot(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(prompt.count("真实月租金："), shots)
                 self.assertNotIn("真实月租金：", prompt.split("\n\n")[-1])
             self.assertEqual(prompts, prepare_few_shot("北京", train, test, shots=shots)[1])
+
+    def test_feature_presence_and_unknown_semantics(self):
+        _, test = integration.load_synthetic_splits()
+        row = test.iloc[0].to_dict()
+        row.update({"区县级": "测试区", "wgs84_lng": 116.123456,
+                    "wgs84_lat": 39.654321, "电梯": "无", "燃气": "无",
+                    "看房": "需提前预约", "租期": "暂无数据", "入住": "随时入住",
+                    "标签": "押一付一,独立阳台,公寓", "配套设置": "天然气,暖气,宽带",
+                    "租金": 987654321})
+        zh = format_property(row, "zh")
+        for expected in ("测试区", "116.123456", "39.654321", "电梯：无",
+                         "燃气：无", "记录不一致", "地铁情况：未知",
+                         "装修情况：未知", "租期：未知", "看房：需提前预约",
+                         "入住：随时入住", "暖气", "宽带", "独立阳台", "公寓",
+                         "未列出的设施情况未知"):
+            self.assertIn(expected, zh)
+        for excluded in ("押一付一", "没有冰箱", "987654321"):
+            self.assertNotIn(excluded, zh)
+        row.update({"电梯": "有", "燃气": "有", "标签": "精装,近地铁",
+                    "配套设置": "床"})
+        zh = format_property(row, "zh")
+        for expected in ("电梯：有", "燃气：有", "装修情况：精装修", "地铁情况：近地铁"):
+            self.assertIn(expected, zh)
+        self.assertNotIn("记录不一致", zh)
+        en = format_property(row, "en")
+        for expected in ("116.123456", "39.654321", "Elevator: yes", "Gas supply: yes",
+                         "appointment required", "Unlisted amenities are unknown"):
+            self.assertIn(expected, en)
+        examples, _ = integration.load_synthetic_splits()
+        prompt = build_prompt("北京", row, examples=[examples.iloc[0]], language="zh")
+        self.assertEqual(prompt.count("WGS84经度："), 2)
+        self.assertNotIn("987654321", prompt)
 
     async def test_integration_same_full_test_set(self):
         with (

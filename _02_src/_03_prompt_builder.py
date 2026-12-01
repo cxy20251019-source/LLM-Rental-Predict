@@ -1,4 +1,5 @@
 """按论文 4.1–4.3 构建中英文提示词，支持 zero-shot 和 few-shot。"""
+import math
 import re
 from collections.abc import Iterable, Mapping
 
@@ -11,9 +12,49 @@ DIRECTIONS = {
 FACILITIES = {
     "洗衣机": "washing machine", "空调": "air conditioner", "衣柜": "wardrobe",
     "电视": "TV", "冰箱": "refrigerator", "热水器": "water heater",
-    "床": "bed", "天然气": "natural gas",
+    "床": "bed", "天然气": "natural gas", "暖气": "heating radiators", "宽带": "broadband internet",
 }
 FLOORS = {"地下室": "basement", "低楼层": "low floor", "中楼层": "middle floor", "高楼层": "high floor"}
+# 付款方式不进入 Prompt；押一付一虽来自标签，仍排除。
+# 精装、近地铁、集中供暖、随时看房由对应专门字段处理。
+OTHER_TAGS = {
+    "公寓": "apartment", "动迁安置房": "resettlement housing",
+    "双卫生间": "two bathrooms", "官方核验": "officially verified listing",
+    "新上": "new listing", "月租": "monthly rental", "独立卫生间": "private bathroom",
+    "独立阳台": "private balcony", "租住保障": "rental protection",
+}
+VIEWING = {
+    "随时可看": "viewing anytime", "需提前预约": "appointment required",
+    "一般下班后可看": "usually viewable after work", "只能周末看房": "weekend viewing only",
+}
+MISSING = {"", "暂无数据", "未知", "未注明", "nan", "none", "<na>", "nat"}
+
+
+def _known(value):
+    return str(value).strip().lower() not in MISSING
+
+
+def _coordinate(value, bound):
+    number = float(value)
+    if not math.isfinite(number) or not -bound <= number <= bound:
+        raise ValueError(f"无效 WGS84 坐标：{value!r}")
+    return f"{number:.6f}"
+
+
+def _binary(value, language):
+    if value not in ("有", "无") and _known(value):
+        raise ValueError(f"未知有无状态：{value!r}")
+    return ({"有": "有", "无": "无"}.get(value, "未知") if language == "zh"
+            else {"有": "yes", "无": "no"}.get(value, "unknown"))
+
+
+def _term_en(value):
+    if not _known(value):
+        return "unknown"
+    return (str(value).replace("个月", " month(s)").replace("年", " year(s)")
+            .replace("以内", " or less").replace("以上", " or more")
+            .replace("~", "–"))
+
 
 
 def format_property(row: Mapping, language: str = PROMPT_LANGUAGE) -> str:
@@ -42,12 +83,21 @@ def format_property(row: Mapping, language: str = PROMPT_LANGUAGE) -> str:
     tags = {tag.strip() for tag in data["标签"].split(",")}
     amenities = {item.strip() for item in data["配套设置"].split(",")}
     listed = [english for chinese, english in FACILITIES.items() if chinese in amenities]
+    district = data["区县级"] if _known(data["区县级"]) else ("未知" if language == "zh" else "unknown")
+    longitude = _coordinate(data["wgs84_lng"], 180)
+    latitude = _coordinate(data["wgs84_lat"], 90)
+    gas = _binary(data["燃气"], language)
+    gas_conflict = data["燃气"] == "无" and "天然气" in amenities
+    viewing = data["看房"] if _known(data["看房"]) else "未知"
+    term = data["租期"] if _known(data["租期"]) else "未知"
+    occupancy = data["入住"] if _known(data["入住"]) else "未知"
+    other_tags = [tag for tag in OTHER_TAGS if tag in tags]
     rental_type = {"整租": "entire-unit rental", "合租": "shared rental"}[data["租赁方式"]]
     heating = {"集中供暖": "central heating", "自采暖": "individual heating"}[data["采暖"]]
     electricity = {"民电": "residential electricity"}[data["用电"]]
     water = {"民水": "residential water supply", "商水": "commercial water supply"}.get(data["用水"], "not specified")
     orientation = ", ".join(DIRECTIONS[item] for item in data["朝向"].split())
-    elevator = {"有": "has an elevator", "无": "has no elevator"}[data["电梯"]]
+    elevator = _binary(data["电梯"], language)
     decoration = "well-decorated" if "精装" in tags else "not specified"
 
     if language == "zh":
@@ -57,26 +107,28 @@ def format_property(row: Mapping, language: str = PROMPT_LANGUAGE) -> str:
         else:
             layout_zh = f"{shared_layout.group(1)}居室，客厅和卫生间数量未注明"
         listed_zh = "、".join(name for name in FACILITIES if name in amenities)
-        decoration_zh = "精装修" if "精装" in tags else "未注明"
+        decoration_zh = "精装修" if "精装" in tags else "未知"
         return (
-            f"房源所在小区：{community_zh}。"
+            f"房源所在小区：{community_zh}，行政区：{district}，WGS84经度：{longitude}，纬度：{latitude}。"
             f"房屋标注面积为{area.group(1)}平方米，位于一栋{floor.group(2)}层建筑的{floor.group(1)}。"
             f"租赁方式为{data['租赁方式']}，户型为{layout_zh}。"
             f"装修情况：{decoration_zh}。用电类型为{data['用电']}，用水类型为{data['用水']}，采暖方式为{data['采暖']}。"
-            f"朝向为{'、'.join(data['朝向'].split())}，电梯：{data['电梯']}。"
-            f"地铁情况：{'近地铁' if '近地铁' in tags else '暂不清楚'}。"
-            f"{'已标注配套设施：' + listed_zh + '。' if listed_zh else ''}"
+            f"朝向为{'、'.join(data['朝向'].split())}，电梯：{elevator}。燃气：{gas}{'（配套设置另标注天然气，记录不一致）' if gas_conflict else ''}。"
+            f"地铁情况：{'近地铁' if '近地铁' in tags else '未知'}。租期：{term}。看房：{viewing}。入住：{occupancy}。"
+            f"已标注配套设施：{listed_zh or '未知'}。未列出的设施情况未知。"
+            f"其他已标注房源标签：{'、'.join(other_tags) or '无其他明确标注'}。未标注标签的对应属性未知。"
         )
 
     return (
-        f"The rental property is located in {community}. "
+        f"The rental property is located in {community}, district: {district}, WGS84 longitude: {longitude}, latitude: {latitude}. "
         f"The listed area is {area.group(1)} square meters. "
         f"It is on a {FLOORS[floor.group(1)]} of a {floor.group(2)}-floor building. "
         f"The rental type is {rental_type}, with a layout of {layout_text}. "
         f"Decoration: {decoration}. Electricity: {electricity}. Water supply: {water}. Heating: {heating}. "
-        f"The orientation is {orientation}, and the building {elevator}. "
-        f"Subway proximity: {'near a subway station' if '近地铁' in tags else 'unknown'}. "
-        f"{'Listed amenities: ' + ', '.join(listed) + '.' if listed else ''}"
+        f"Orientation: {orientation}. Elevator: {elevator}. Gas supply: {gas}{' (natural gas is listed among amenities; records conflict)' if gas_conflict else ''} . "
+        f"Subway proximity: {'near a subway station' if '近地铁' in tags else 'unknown'}. Rental term: {_term_en(term)}. Viewing: {VIEWING.get(viewing, 'unknown' if not _known(viewing) else viewing)}. Move-in: {'anytime' if occupancy == '随时入住' else (occupancy if _known(occupancy) else 'unknown')}. "
+        f"Listed amenities: {', '.join(listed) or 'unknown'}. Unlisted amenities are unknown. "
+        f"Other listed tags: {', '.join(OTHER_TAGS[tag] for tag in other_tags) or 'none explicitly listed'}. Unlisted tags do not imply absence."
     )
 
 

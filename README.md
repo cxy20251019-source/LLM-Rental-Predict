@@ -1,6 +1,6 @@
 # LLM Rental Predict
 
-北京、上海、西安房屋月租金预测，比较 zero-shot、random few-shot、similarity few-shot。当前已实现三城通用 Zero-shot、联调和离线评价，Few-shot 样本选择及绘图仍待实现。
+北京、上海、西安房屋月租金预测，比较 zero-shot、random few-shot、similarity few-shot。当前已实现三城通用 Zero-shot、随机 Few-shot、联调和离线评价；相似度选择及绘图仍待实现。
 
 ## 实验规范
 
@@ -36,17 +36,21 @@ PyCharm 直接运行 `_03_experiments/_01_run_zero_shot.py` 会显示交互参�
 
 ## 输出及评价
 
-`_04_results/predictions/<城市英文目录>/0_shot.xlsx`：主表保存房源 ID、真实租金、五模型预测及 Prompt；attempts 表记录最终响应文本、请求状态、返回模型 ID、配置指纹及 Token 用量。重试的中间失败不逐次计量，不能将日志中的 Token 费用当成账单。已完成的值不覆盖；旧表缺少日志时保留数值并标记未核验，不伪造历史记录。不同已记录配置禁止混用。失败留空并记录 JSONL，可续跑；跨进程独占同一结果文件，运行时关闭 Excel/WPS。
+`_04_results/v2_geo/predictions/<城市英文目录>/0_shot.xlsx`：主表保存房源 ID、真实租金、五模型预测及 Prompt；attempts 表记录最终响应文本、请求状态、返回模型 ID、配置指纹及 Token 用量。重试的中间失败不逐次计量，不能将日志中的 Token 费用当成账单。已完成的值不覆盖；旧表缺少日志时保留数值并标记未核验，不伪造历史记录。不同已记录配置禁止混用。失败留空并记录 JSONL，可续跑；跨进程独占同一结果文件，运行时关闭 Excel/WPS。
 
 ```bash
 python -m _02_src._06_evaluation --city 上海 --model deepseek
 python -m _02_src._06_evaluation --city 北京 上海 西安 --common deepseek glm qwen hunyuan openai
 ```
 
-评价离线运行，计算 RMSE、MAE、R²、成功率和共同有效样本指标，各城市独立输出到 `_04_results/metrics/<城市英文目录>/`。DeepSeek 费用仅是原有估算规则，须按实际账单核对；其他模型不估算费用。
+评价离线运行，计算 RMSE、MAE、R²、成功率和共同有效样本指标，各城市独立输出到 `_04_results/v2_geo/metrics/<城市英文目录>/`。DeepSeek 费用仅是原有估算规则，须按实际账单核对；其他模型不估算费用。
 
 ## 目录
 
 - `_01_config.py`：统一实验参数；`_03_main.py`：CLI 和数据准备入口。
 - `_01_data/`：原始和本地规范数据；`_02_src/`：核心函数；`_03_experiments/`：正式执行器。
 - `_04_results/`：正式输出；`_05_tests/`：离线测试和虚构数据联调；`_06_notebooks/`：探索。
+
+### v2_geo 特征版本
+
+正式及虚构联调统一使用19个字段，补入行政区、WGS84经纬度、燃气、看房、租期和入住；车位、维护时间、付款方式（含押一付一标签）不进入 Prompt。明确有/无按记录保留，未列设施或标签为未知，燃气与配套标注冲突时同时保留并提示。旧版结果留在原目录，不能直接与新版 Few-shot 混合评价。

@@ -1,5 +1,7 @@
 # 结果目录
 
+新版 Prompt 的默认结果根目录为 `_04_results/v2_geo/`；以下相对路径均位于该版本目录下。旧版 `_04_results/predictions/` 保留，不覆盖、不续跑、不与新版混用。
+
 正式测试预测路径示例：`predictions/Shanghai/random/5_shot.xlsx`；zero-shot 使用 `predictions/Shanghai/0_shot.xlsx`。验证集结果另存于 `validation/` 下，避免覆盖测试结果。每个 Excel 对应一个城市、策略和 shot 数，包含样本 ID、真实租金、各 LLM 预测租金列。日志与评价指标独立保存。
 
 ## 保存与续跑

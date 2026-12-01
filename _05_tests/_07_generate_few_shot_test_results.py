@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pandas as pd
 
-from _01_config import FEATURE_COLUMNS, MAX_RETRIES, MODEL_ALIASES, MODELS, RANDOM_SEED, ROOT, SHOTS
+from _01_config import FEATURE_COLUMNS, MAX_RETRIES, MODEL_ALIASES, MODELS, PROMPT_VERSION, RANDOM_SEED, ROOT, SHOTS
 from _02_src._01_data_loader import ID_COLUMN
 from _02_src._03_prompt_builder import build_prompt
 from _02_src._05_result_writer import result_path
@@ -17,7 +17,7 @@ from _03_experiments._02_run_few_shot import run_few_shot
 from _03_main import add_prediction_arguments, _parse_run_arguments
 
 CSV_PATH = ROOT / "_01_data" / "test_data_50.csv"
-TEST_RESULTS_DIR = Path(__file__).resolve().parent / "test_result" / "synthetic_split_30_20"
+TEST_RESULTS_DIR = Path(__file__).resolve().parent / "test_result" / "synthetic_split_30_20" / PROMPT_VERSION
 
 
 def load_synthetic_splits():

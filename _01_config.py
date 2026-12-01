@@ -4,7 +4,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 # 用 python _03_main.py prepare-data 生成正式实验读取的楼层规范数据。
 DATA_PATH = ROOT / "_01_data" / "三城数据_楼层规范.xlsx"
-RESULTS_DIR = ROOT / "_04_results"
+PROMPT_VERSION = "v2_geo"
+# 新旧特征实验必须分开，避免续跑混用历史预测。
+RESULTS_DIR = ROOT / "_04_results" / PROMPT_VERSION
 
 CITIES = ("北京", "上海", "西安")
 CITY_DIRS = {"北京": "Beijing", "上海": "Shanghai", "西安": "Xian"}
@@ -76,6 +78,7 @@ SAVE_RETRY_DELAY = 5.0  # 每次保存重试间隔（秒）
 FEATURE_COLUMNS = (
     "标题", "房屋类型", "标签", "租赁方式", "面积", "楼层",
     "用电", "用水", "采暖", "朝向", "电梯", "配套设置",
+    "区县级", "wgs84_lng", "wgs84_lat", "燃气", "看房", "租期", "入住",
 )
 
 # 正式实验统一使用中文；英文仅供后续对照实验按需启用。
