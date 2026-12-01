@@ -373,7 +373,4 @@ class ResultWriter:
         finally:
             if not keep_recovery:
                 temp_path.unlink(missing_ok=True)
-            try:
-                self.export_cache.rmdir()  # 空缓存目录不保留；其他写入者正在使用时跳过。
-            except OSError:
-                pass
+            # 保留空缓存目录，避免另一个城市的导出进程在创建暂存文件前目录被删除。

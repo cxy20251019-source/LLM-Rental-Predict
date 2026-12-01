@@ -138,7 +138,7 @@ class TestResultWriter(unittest.TestCase):
                 writer.save()
         self.assertFalse(writer.path.exists())
         self.assertEqual(list(writer.path.parent.glob("*.xlsx")), [])
-        self.assertFalse(writer.export_cache.exists())
+        self.assertEqual(list(writer.export_cache.iterdir()), [])
         writer.workbook.close()
 
         resumed = self.writer(journal=True)
