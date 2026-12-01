@@ -60,12 +60,15 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
         self.requests.append((request, body))
         if self.http_status != 200:
             return httpx.Response(self.http_status, json={"error": {"message": "test"}})
-        return httpx.Response(200, json={
-            "id": f"mock-response-{len(self.requests)}", "created": 1, "object": "chat.completion", "model": body["model"],
+        event = {
+            "id": f"mock-response-{len(self.requests)}", "created": 1,
+            "object": "chat.completion.chunk", "model": body["model"],
             "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": self.content}}],
+                         "delta": {"role": "assistant", "content": self.content}}],
             "usage": {"prompt_tokens": 120, "completion_tokens": 5, "total_tokens": 125},
-        })
+        }
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
 
     async def run_model(self, model, limit=1):
         return await run_shanghai(model, self.data, self.prompts, limit=limit, results_dir=self.root)
@@ -79,6 +82,9 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body, {
                     "model": model["model"],
                     "messages": [{"role": "user", "content": self.prompts[self.ids[0]]}],
+                    "stream": True, "stream_options": {"include_usage": True},
+                    **({"tool_choice": "none"} if key in ("openai", "deepseek") else {}),
+                    **({"enable_search": False} if key == "qwen" else {}),
                 })
                 self.assertNotIn("123456789", body["messages"][0]["content"])
                 self.assertNotIn(self.ids[0], body["messages"][0]["content"])

@@ -25,4 +25,6 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - run: python -m compileall -q _01_config.py _03_main.py _02_src _03_experiments _05_tests
+      - run: python _05_tests/_02_test_llm_client.py
+      - run: python -m unittest discover -s _05_tests -p "_04_test_shanghai_zero_shot.py"
       - run: python _05_tests/_09_test_real_data_prompts.py

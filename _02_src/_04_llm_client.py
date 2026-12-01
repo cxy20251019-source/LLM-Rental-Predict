@@ -52,9 +52,41 @@ class StreamInterruptedError(RuntimeError):
     """流式响应在收到结束状态前中断，可以重试。"""
 
 
+def validate_offline_options(options):
+    """拒绝声明工具或搜索选项，含 SDK extra_body；不静默改写不合规请求。"""
+    for body in (options, options.get("extra_body") or {}):
+        if not isinstance(body, dict):
+            raise ValueError("请求参数必须为字典")
+        if body.get("tools") or body.get("functions") or body.get("tool_choice", "none") != "none":
+            raise ValueError("非联网实验禁止工具调用")
+        if body.get("function_call", "none") != "none":
+            raise ValueError("非联网实验禁止函数调用")
+        if "enable_search" in body and body["enable_search"] is not False:
+            raise ValueError("非联网实验禁止开启搜索")
+        if any(key in body for key in ("web_search_options", "search_options", "web_search", "search_enable")):
+            raise ValueError("非联网实验禁止传入联网搜索配置")
+
+
+def _field(obj, name):
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _reject_tool_evidence(obj):
+    """拒绝服务端明确返回的工具/搜索证据；无证据不代表已验证服务端完全离线。"""
+    if any(_field(obj, key) for key in ("tool_calls", "function_call", "search_results", "web_search")):
+        raise ValueError("非联网实验收到工具或搜索调用记录")
+    for annotation in _field(obj, "annotations") or ():
+        if _field(annotation, "type") == "url_citation":
+            raise ValueError("非联网实验收到网页引用")
+    tool_usage = _field(obj, "tool_usage")
+    if _field(tool_usage, "web_search_call"):
+        raise ValueError("非联网实验收到搜索用量")
+
+
 async def request_completion(client: AsyncOpenAI, model_config: dict, prompt: str):
     """独立流式请求；拼接正文并保留结束状态、响应 ID 和最终用量。"""
     options = dict(model_config.get("request_options", {}))
+    validate_offline_options(options)
     options["stream"] = True
     options["stream_options"] = {
         **(options.get("stream_options") or {}),
@@ -73,15 +105,20 @@ async def request_completion(client: AsyncOpenAI, model_config: dict, prompt: st
     try:
         async with stream:
             async for chunk in stream:
+                _reject_tool_evidence(chunk)
                 response_id = getattr(chunk, "id", None) or response_id
                 returned_model = getattr(chunk, "model", None) or returned_model
                 if getattr(chunk, "usage", None) is not None:
                     usage = chunk.usage
+                    _reject_tool_evidence(usage)
                 # 最终用量块可不含 choices；不把 reasoning_content 混入正文。
                 for choice in (getattr(chunk, "choices", None) or []):
                     if getattr(choice, "index", 0) != 0:
                         continue
-                    content = getattr(getattr(choice, "delta", None), "content", None)
+                    delta = getattr(choice, "delta", None)
+                    _reject_tool_evidence(choice)
+                    _reject_tool_evidence(delta)
+                    content = getattr(delta, "content", None)
                     if content is not None:
                         parts.append(content)
                     if getattr(choice, "finish_reason", None) is not None:

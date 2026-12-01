@@ -16,7 +16,7 @@ SHOTS = (0, 1, 5, 10, 20)
 STRATEGIES = ("random", "similarity")
 
 # 五个原有模型家族的 OpenAI-compatible API 配置。
-# 每个模型可单独设置推理参数；暂时保留各厂商默认值，正式实验前统一确认。
+# 固定非联网实验：不声明搜索或其他工具；支持显式关闭的厂商传入关闭参数。
 # 配置本身不发送请求；本地 .env 中填写密钥和接口地址。
 MODELS = (
     {
@@ -25,7 +25,7 @@ MODELS = (
         "api_key_env": "OPENAI_API_KEY",
         "base_url_env": "OPENAI_BASE_URL",
         "base_url": "https://api.openai.com/v1",
-        "request_options": {},
+        "request_options": {"tool_choice": "none"},
     },
     {
         "name": "GLM-5.3",
@@ -41,7 +41,7 @@ MODELS = (
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url_env": "DEEPSEEK_BASE_URL",
         "base_url": "https://api.deepseek.com",
-        "request_options": {},
+        "request_options": {"tool_choice": "none"},
     },
     {
         "name": "Qwen3.8-Max",
@@ -49,7 +49,7 @@ MODELS = (
         "api_key_env": "QWEN_API_KEY",
         "base_url_env": "QWEN_BASE_URL",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "request_options": {},
+        "request_options": {"extra_body": {"enable_search": False}},
     },
     {
         "name": "Hy4",

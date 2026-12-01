@@ -91,6 +91,48 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
                        "stream_options": {"include_usage": True}},
                 )
 
+    async def test_fixed_offline_model_options(self):
+        expected = {
+            "OPENAI_API_KEY": {"tool_choice": "none"},
+            "GLM_API_KEY": {},
+            "DEEPSEEK_API_KEY": {"tool_choice": "none"},
+            "QWEN_API_KEY": {"extra_body": {"enable_search": False}},
+            "HUNYUAN_API_KEY": {},
+        }
+        self.assertEqual({m["api_key_env"]: m["request_options"] for m in MODELS}, expected)
+
+    async def test_reject_search_before_request(self):
+        for options in (
+            {"tools": [{"type": "web_search"}]},
+            {"tool_choice": "auto"},
+            {"extra_body": {"enable_search": True}},
+            {"extra_body": {"web_search_options": {"enable": True}}},
+            {"extra_body": {"tool_choice": "required"}},
+            {"web_search_options": {}},
+        ):
+            with self.subTest(options=options):
+                create = AsyncMock()
+                client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+                with self.assertRaises(ValueError):
+                    await predict_rent(client, {"model": "mock", "request_options": options}, "test")
+                create.assert_not_awaited()
+
+    async def test_reject_explicit_server_search_evidence(self):
+        for field, value in (
+            ("search_results", [{"url": "https://example.invalid"}]),
+            ("web_search", [{"title": "test"}]),
+            ("tool_calls", [{"type": "function"}]),
+            ("annotations", [{"type": "url_citation"}]),
+            ("tool_usage", {"web_search_call": 1}),
+        ):
+            with self.subTest(field=field):
+                response = chunk("3500", "stop")
+                setattr(response, field, value)
+                create = AsyncMock(return_value=FakeStream([response]))
+                client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+                with self.assertRaises(ValueError):
+                    await predict_rent(client, {"model": "mock"}, "test")
+
     async def test_retry_connection_error(self):
         error = APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
         with patch("_02_src._04_llm_client.predict_rent", new_callable=AsyncMock) as call, \
