@@ -4,6 +4,11 @@ import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pandas as pd
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -12,6 +17,9 @@ from _01_config import MODEL_ALIASES
 from _02_src._01_data_loader import ID_COLUMN
 from _03_experiments._02_run_few_shot import prepare_few_shot, run_few_shot_experiment
 from _03_experiments import _02_run_few_shot as few_experiment
+from _03_experiments import _01_run_zero_shot as zero_experiment
+from _02_src._05_result_writer import ResultWriter
+from _01_config import MODELS
 from _02_src._03_prompt_builder import build_prompt, format_property
 from _05_tests import _07_generate_few_shot_test_results as integration
 import _03_main as main_entry
@@ -74,6 +82,49 @@ class TestFewShot(unittest.IsolatedAsyncioTestCase):
             stage.side_effect = [True, False]
             self.assertFalse(await run_few_shot_experiment())
             self.assertEqual([c.kwargs["shots"] for c in stage.await_args_list], [1, 5])
+
+    async def test_progress_resumes_and_counts_all_rounds(self):
+        model = MODELS[0]
+        name = model["name"]
+        ids = ["fixture-1", "fixture-2", "fixture-3"]
+        data = pd.DataFrame({ID_COLUMN: ids, "租金": [2000, 3000, 4000]})
+        prompts = {i: f"虚构提示词 {i}" for i in ids}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 第一轮 Excel 已保存一条；SQLite 还含未导出的一条及失败记录。
+            writer = ResultWriter("北京", data, shots=1, strategy="random", results_dir=root,
+                                  prompts=prompts, journal=True)
+            writer.write_attempt(ids[0], model, "fixture", status="成功", rent=2100)
+            writer.save()
+            writer.write_attempt(ids[1], model, "fixture", status="成功", rent=3100)
+            writer.write_attempt(ids[2], model, "fixture", status="HTTP 400")
+            writer.workbook.close()
+            # 后续轮也有历史成功值：总体进度必须计入。
+            writer = ResultWriter("北京", data, shots=5, strategy="random", results_dir=root,
+                                  prompts=prompts, journal=True)
+            writer.write_attempt(ids[0], model, "fixture", status="成功", rent=2200)
+            writer.save()
+            writer.workbook.close()
+            progress = few_experiment._batch_progress(root, [name], ["北京"], (3, 3, 3))
+            self.assertEqual(progress.saved, {1: 2, 5: 1, 10: 0, 20: 0})
+            self.assertIn("总进度 3/12", progress.summary(1))
+            response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop",
+                                       message=SimpleNamespace(content="4100"))],
+                                       usage=None, model=model["model"], id=None)
+            with (
+                patch.object(ResultWriter, "check_run_config"),
+                patch.object(zero_experiment, "create_client", return_value=MagicMock(base_url=model["base_url"])),
+                patch.object(zero_experiment, "predict_rent_with_retry", new_callable=AsyncMock, return_value=response) as predict,
+                redirect_stdout(StringIO()) as console,
+            ):
+                self.assertTrue(await zero_experiment.run_prepared_zero_shot(
+                    {"北京": (data, prompts)}, [model], shots=1, strategy="random",
+                    results_dir=root, concurrency=1, progress=progress,
+                ))
+            self.assertEqual(predict.await_count, 1)
+            self.assertIn(f"[1-shot] 北京 / {name} 已保存 3/3 条", console.getvalue())
+            self.assertIn("本轮 3/3 | 总进度 4/12", console.getvalue())
+            self.assertEqual(progress.saved, {1: 3, 5: 1, 10: 0, 20: 0})
 
     async def test_synthetic_defaults_to_all_shots(self):
         with (

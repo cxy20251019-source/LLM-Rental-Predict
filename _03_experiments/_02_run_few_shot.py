@@ -1,5 +1,9 @@
 """随机 few-shot 实验：复用现有的批量推理、重试和结果保存流程。"""
 import hashlib
+import json
+import math
+import sqlite3
+from contextlib import closing
 import re
 import sys
 from pathlib import Path
@@ -17,7 +21,9 @@ from _01_config import (
 from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN, load_city_data
 from _02_src._02_selection import select_random_examples
 from _02_src._03_prompt_builder import build_prompt, format_property
-from _03_experiments._01_run_zero_shot import run_prepared_zero_shot
+from _03_experiments._01_run_zero_shot import PredictionProgress, run_prepared_zero_shot
+from _02_src._05_result_writer import result_path
+from openpyxl import load_workbook
 
 
 def prepare_few_shot(city, train_df, test_df, *, shots,
@@ -83,20 +89,67 @@ async def run_few_shot(
     )
 
 
+def _existing_successes(path, model_names):
+    """只读统计 Excel 与 SQLite 成功值的并集；重复事件不重复计数。"""
+    keys = set()
+    def add(house_id, model, rent):
+        if house_id is not None and model in model_names and isinstance(rent, (int, float)) and not isinstance(rent, bool) and math.isfinite(rent) and rent > 0:
+            keys.add((str(house_id), model))
+    if path.exists():
+        book = load_workbook(path, read_only=True, data_only=True)
+        try:
+            rows = book["predictions"].iter_rows(values_only=True)
+            headers = next(rows)
+            if headers[0] != ID_COLUMN:
+                raise ValueError(f"结果表 ID 列不正确：{path}")
+            for row in rows:
+                for model in model_names:
+                    if model in headers:
+                        add(row[0], model, row[headers.index(model)])
+        finally:
+            book.close()
+    journal = path.with_suffix(".sqlite3")
+    if journal.exists():
+        with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for (payload,) in db.execute("SELECT payload FROM events"):
+                house_id, model, _, _, rent = json.loads(payload)["values"][:5]
+                add(house_id, model, rent)
+    return len(keys)
+
+
+def _batch_progress(results_dir, model_names, cities, expected_sizes):
+    names = set(model_names) if model_names is not None else {m["name"] for m in MODELS}
+    selected = tuple(cities) if cities is not None else CITIES
+    totals = dict.fromkeys(SHOTS[1:], expected_sizes[2] * len(names) * len(selected))
+    saved = {}
+    for shots in SHOTS[1:]:
+        saved[shots] = 0
+        for city in selected:
+            path = result_path(city, shots=shots, strategy="random", results_dir=results_dir)
+            try:
+                saved[shots] += _existing_successes(path, names)
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                # 进度预览不替代本轮 ResultWriter 的正式校验。
+                print(f"进度快照读取失败：{city} {shots}-shot（{type(exc).__name__}），进入该轮后重新统计。", flush=True)
+    return PredictionProgress(totals, saved)
+
+
 async def run_few_shot_experiment(
     *, shots=None, data_path=DATA_PATH, results_dir=RESULTS_DIR, dry_run=False,
     model_names=None, cities=None, limit=None, concurrency=CONCURRENCY,
     max_retries=MAX_RETRIES, pause_output_tokens=None, timeout_seconds=None,
-    expected_sizes=(1200, 400, 400),
+    expected_sizes=(1200, 400, 400), progress=None,
 ):
     """正式实验：默认依次运行全部非零 shot，单轮完成后再开始下一轮。"""
     if shots is None:
-        for k in SHOTS[1:]:
+        progress = None if dry_run else _batch_progress(results_dir, model_names, cities, expected_sizes)
+        for index, k in enumerate(SHOTS[1:], 1):
+            print(f"[{k}-shot] 第 {index}/{len(SHOTS)-1} 轮", flush=True)
             if not await run_few_shot_experiment(
                 shots=k, data_path=data_path, results_dir=results_dir, dry_run=dry_run,
                 model_names=model_names, cities=cities, limit=limit, concurrency=concurrency,
                 max_retries=max_retries, pause_output_tokens=pause_output_tokens,
-                timeout_seconds=timeout_seconds, expected_sizes=expected_sizes,
+                timeout_seconds=timeout_seconds, expected_sizes=expected_sizes, progress=progress,
             ):
                 print(f"{k}-shot 未完成，暂停后续 shot；以原参数续跑即可。", flush=True)
                 return False
@@ -134,5 +187,5 @@ async def run_few_shot_experiment(
     return await run_prepared_zero_shot(
         prepared, models, results_dir=results_dir, shots=shots, strategy="random",
         limit=limit, concurrency=concurrency, max_retries=max_retries,
-        pause_output_tokens=pause_output_tokens, timeout_seconds=timeout_seconds,
+        pause_output_tokens=pause_output_tokens, timeout_seconds=timeout_seconds, progress=progress,
     )

@@ -34,7 +34,7 @@ python _03_main.py zero-shot --all-models
 
 PyCharm 直接运行 `_03_experiments/_01_run_zero_shot.py` 会显示交互参数说明，例如输入 `--models qwen --city 北京 --dry-run`，回车执行；空行退出。
 
-Few-shot 的 `--shots` 为可选参数，例如 `python _03_main.py few-shot --all-models` 依次运行 Random 1、5、10、20-shot；指定 `--shots 5` 则只运行 5-shot。各轮独立保存，续跑仅补空值。某轮未完成或触发暂停时，停止后续轮次以免重复发生 API 错误；解决问题后原命令续跑。Similarity 尚未实现，不包含在默认运行中。
+Few-shot 的 `--shots` 为可选参数，例如 `python _03_main.py few-shot --all-models` 依次运行 Random 1、5、10、20-shot；指定 `--shots 5` 则只运行 5-shot。各轮独立保存，续跑仅补空值。某轮未完成或触发暂停时，停止后续轮次以免重复发生 API 错误；解决问题后原命令续跑。Similarity 尚未实现，不包含在默认运行中。每条预测日志显示当前 Shot、城市及模型进度、当前轮累计成功数；默认四轮还显示所选城市和模型的总体成功进度（计入历史 Excel/SQLite 成功记录，失败不计入；`--limit` 不缩小完整实验的进度分母）。
 
 ## 输出及评价
 

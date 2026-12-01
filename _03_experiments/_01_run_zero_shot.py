@@ -85,6 +85,30 @@ def _record_failure(log_path, model_name, stage, status, *, city=None, house_id=
         log.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+class PredictionProgress:
+    """当前轮与跨轮累计的成功预测数；仅用于显示，不参与调度。"""
+
+    def __init__(self, totals, saved=None):
+        self.totals = dict(totals)
+        self.saved = dict.fromkeys(self.totals, 0)
+        if saved is not None:
+            self.saved.update(saved)
+
+    def reset_round(self, shots, total, saved):
+        self.totals[shots] = total
+        self.saved[shots] = saved
+
+    def record_success(self, shots):
+        self.saved[shots] += 1
+
+    def summary(self, shots):
+        text = f"本轮 {self.saved[shots]}/{self.totals[shots]}"
+        if len(self.totals) > 1:
+            done, total = sum(self.saved.values()), sum(self.totals.values())
+            text += f" | 总进度 {done}/{total}（{done / total:.1%}）" if total else " | 总进度 0/0"
+        return text
+
+
 class ConcurrencyBudget:
     """固定总额度，按仍在运行的模型平均分配；模型退出时释放其份额。"""
 
@@ -128,7 +152,8 @@ class ConcurrencyBudget:
 
 
 async def _run_model(model, city_runs, log_path, *, budget, limit,
-                     max_retries, timeout_seconds, pause_output_tokens):
+                     max_retries, timeout_seconds, pause_output_tokens, shots=0, progress=None):
+    shot_label = f"[{shots}-shot]" if shots else "[Zero-shot]"
     name = model["name"]
     pending = [(city, writer, prompts, writer.pending_ids(name)[:limit])
                for city, (writer, prompts) in city_runs.items()]
@@ -137,7 +162,7 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
     try:
         client = create_client(model) if timeout_seconds is None else create_client(model, timeout_seconds=timeout_seconds)
     except ValueError:
-        _record_failure(log_path, name, "API 配置", "未配置密钥或地址")
+        _record_failure(log_path, name, f"{shot_label} API 配置", "未配置密钥或地址")
         return False
 
     async def request(house_id, prompts, writer):
@@ -173,7 +198,7 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
                 continue
             total = len(prompts)
             saved = total - len(writer.pending_ids(name))
-            label = f"{city} / {name}"
+            label = f"{shot_label} {city} / {name}"
             print(f"{label} 开始预测，已保存 {saved}/{total} 条", flush=True)
             offset = 0
             paused = False
@@ -205,10 +230,13 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
                         in_flight.remove(task)
                         if rent is None:
                             complete = False
-                            _record_failure(log_path, name, "预测", status, city=city, house_id=house_id)
+                            _record_failure(log_path, name, f"{shot_label} 预测", status, city=city, house_id=house_id)
                         else:
                             saved += 1
-                            print(f"{label} 已保存 {saved}/{total} 条", flush=True)
+                            if progress is not None:
+                                progress.record_success(shots)
+                            suffix = f" | {progress.summary(shots)}" if progress is not None else ""
+                            print(f"{label} 已保存 {saved}/{total} 条{suffix}", flush=True)
                         output_tokens = getattr(getattr(response, "usage", None), "completion_tokens", None)
                         exceed = (pause_output_tokens is not None and output_tokens is not None
                                   and output_tokens > pause_output_tokens)
@@ -230,7 +258,7 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
 
 async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, test_layout=False,
                                  limit=None, concurrency=CONCURRENCY, max_retries=MAX_RETRIES,
-                                 pause_output_tokens=None, timeout_seconds=None, shots=0, strategy=None):
+                                 pause_output_tokens=None, timeout_seconds=None, shots=0, strategy=None, progress=None):
     """共享执行器：兼容 zero-shot 与 few-shot；保留原有并发、重试及续跑逻辑。"""
     models = tuple(models)
     if not prepared or not models:
@@ -257,12 +285,21 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
                                       test_layout=test_layout, prompts=prompts, journal=True)
                 city_runs[city] = writer, prompts
                 print(f"{city} 结果表 {writer.path}", flush=True)
+            round_total = sum(len(prompts) * len(models) for _, prompts in city_runs.values())
+            round_saved = round_total - sum(len(writer.pending_ids(model["name"]))
+                                            for writer, _ in city_runs.values() for model in models)
+            if progress is None:
+                progress = PredictionProgress({shots: round_total})
+            progress.reset_round(shots, round_total, round_saved)
+            shot_label = f"[{shots}-shot]" if shots else "[Zero-shot]"
+            print(f"{shot_label} 开始本轮：{progress.summary(shots)}", flush=True)
+
             async def run_and_release(model):
                 try:
                     return await _run_model(
                         model, city_runs, log_path, budget=budget, limit=limit,
                         max_retries=max_retries, timeout_seconds=timeout_seconds,
-                        pause_output_tokens=pause_output_tokens,
+                        pause_output_tokens=pause_output_tokens, shots=shots, progress=progress,
                     )
                 finally:
                     # _run_model 已等待/清理本模型正在执行的请求，才归还额度。
@@ -273,9 +310,10 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
             for city, (writer, prompts) in city_runs.items():
                 total = len(prompts) * len(models)
                 missing = sum(len(writer.pending_ids(model["name"])) for model in models)
-                print(f"{city} 已保存 {total - missing}/{total} 条预测", flush=True)
+                print(f"{shot_label} {city} 已保存 {total - missing}/{total} 条预测", flush=True)
             label = "Zero-shot" if shots == 0 else f"{strategy} {shots}-shot"
             print(f"{label} 本轮所选任务已完成" if completed else f"{label} 有未完成任务，可续跑", flush=True)
+            print(f"{shot_label} 本轮结束：{progress.summary(shots)}", flush=True)
             return completed
         finally:
             for task in tasks:
