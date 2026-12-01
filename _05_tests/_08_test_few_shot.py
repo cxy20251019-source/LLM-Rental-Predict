@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _01_config import MODEL_ALIASES
 from _02_src._01_data_loader import ID_COLUMN
-from _03_experiments._02_run_few_shot import prepare_few_shot
+from _03_experiments._02_run_few_shot import prepare_few_shot, run_few_shot_experiment
+from _03_experiments import _02_run_few_shot as few_experiment
 from _02_src._03_prompt_builder import build_prompt, format_property
 from _05_tests import _07_generate_few_shot_test_results as integration
 import _03_main as main_entry
@@ -61,6 +62,27 @@ class TestFewShot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt.count("WGS84经度："), 2)
         self.assertNotIn("987654321", prompt)
 
+    async def test_all_shots_default_order_and_pause(self):
+        with (
+            patch.object(few_experiment, "run_few_shot_experiment", new_callable=AsyncMock, return_value=True) as stage,
+            redirect_stdout(StringIO()),
+        ):
+            self.assertTrue(await run_few_shot_experiment(model_names=["model"], concurrency=80))
+            self.assertEqual([c.kwargs["shots"] for c in stage.await_args_list], [1, 5, 10, 20])
+            self.assertTrue(all(c.kwargs["concurrency"] == 80 for c in stage.await_args_list))
+            stage.reset_mock()
+            stage.side_effect = [True, False]
+            self.assertFalse(await run_few_shot_experiment())
+            self.assertEqual([c.kwargs["shots"] for c in stage.await_args_list], [1, 5])
+
+    async def test_synthetic_defaults_to_all_shots(self):
+        with (
+            patch.object(integration, "run_few_shot", new_callable=AsyncMock, return_value=True) as stage,
+            redirect_stdout(StringIO()),
+        ):
+            self.assertTrue(await integration.generate_few_shot_test_results())
+        self.assertEqual([c.kwargs["shots"] for c in stage.await_args_list], [1, 5, 10, 20])
+
     async def test_integration_same_full_test_set(self):
         with (
             patch.object(integration, "run_prepared_zero_shot", new_callable=AsyncMock, return_value=True) as zero,
@@ -79,7 +101,7 @@ class TestFewShot(unittest.IsolatedAsyncioTestCase):
 class TestFewShotCommand(unittest.TestCase):
     def test_interactive_few_shot(self):
         with (
-            patch("builtins.input", side_effect=["--models deepseek", "--models deepseek --shots 5"]) as prompt,
+            patch("builtins.input", side_effect=["--models deepseek --shots 3", "--models deepseek --shots 5"]) as prompt,
             patch.object(main_entry, "run_few_shot_experiment", new_callable=AsyncMock, return_value=True) as run,
             redirect_stdout(StringIO()), redirect_stderr(StringIO()),
         ):
@@ -88,6 +110,14 @@ class TestFewShotCommand(unittest.TestCase):
         self.assertEqual(run.await_args.kwargs["shots"], 5)
         self.assertIsNone(run.await_args.kwargs["limit"])
         self.assertEqual(run.await_args.kwargs["model_names"], [MODEL_ALIASES["deepseek"]["name"]])
+
+    def test_default_shots_cli(self):
+        with (
+            patch.object(main_entry, "run_few_shot_experiment", new_callable=AsyncMock, return_value=True) as run,
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(main_entry.main(["few-shot", "--models", "glm"]), 0)
+            self.assertIsNone(run.await_args.kwargs["shots"])
 
     def test_integration_console(self):
         with (

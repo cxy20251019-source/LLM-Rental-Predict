@@ -33,11 +33,21 @@ def load_synthetic_splits():
 
 
 async def generate_few_shot_test_results(
-    *, shots, model_names=None, all_models=False, dry_run=False, concurrency=5,
+    *, shots=None, model_names=None, all_models=False, dry_run=False, concurrency=5,
     max_retries=MAX_RETRIES, pause_output_tokens=None, timeout_seconds=None,
     results_dir=TEST_RESULTS_DIR,
 ):
     """预测固定测试集全部 20 条；shots=0 也可用于对照联调。"""
+    if shots is None:
+        for k in SHOTS[1:]:
+            if not await generate_few_shot_test_results(
+                shots=k, model_names=model_names, all_models=all_models, dry_run=dry_run,
+                concurrency=concurrency, max_retries=max_retries, pause_output_tokens=pause_output_tokens,
+                timeout_seconds=timeout_seconds, results_dir=results_dir,
+            ):
+                print(f"{k}-shot 未完成，暂停后续联调。", flush=True)
+                return False
+        return True
     if isinstance(shots, bool) or shots not in SHOTS:
         raise ValueError(f"shots 必须为 {SHOTS}")
     train_df, test_df = load_synthetic_splits()

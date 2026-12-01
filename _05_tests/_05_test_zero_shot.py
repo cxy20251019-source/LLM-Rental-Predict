@@ -17,7 +17,7 @@ from openpyxl import Workbook, load_workbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import _03_main as main_entry
-from _01_config import CITIES, CITY_DIRS, CONCURRENCY, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODELS, SPLITS
+from _01_config import CITIES, CITY_DIRS, CONCURRENCY, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODEL_CONCURRENCY_CAPS, MODELS, SPLITS
 from _02_src._01_data_loader import load_data
 from _02_src._05_result_writer import ResultWriter
 from _03_experiments import _01_run_zero_shot as zero_shot
@@ -238,16 +238,24 @@ class TestZeroShot(unittest.IsolatedAsyncioTestCase):
                 book.close()
 
     async def test_default_budget_and_hard_model_cap(self):
-        self.assertEqual(CONCURRENCY, 40)
         self.assertEqual(MAX_MODEL_CONCURRENCY, 80)
+        self.assertEqual(MODEL_CONCURRENCY_CAPS, {"GLM-5.3-Flash": 30})
         names = [model["name"] for model in MODELS]
-        budget = zero_shot.ConcurrencyBudget(names, CONCURRENCY)
-        self.assertEqual(budget.total, 200)
-        for active_count in range(5, 0, -1):
-            shares = [budget.share(name) for name in budget.active]
-            self.assertTrue(all(1 <= n <= 80 for n in shares))
-            self.assertEqual(sum(shares), min(200, active_count * 80))
-            budget.finish(budget.active[0])
+        glm = "GLM-5.3-Flash"
+        for initial in (CONCURRENCY, 80):
+            budget = zero_shot.ConcurrencyBudget(names, initial)
+            self.assertEqual(budget.total, 5 * initial)
+            # Leave GLM last: even all released budget cannot increase it past 30.
+            for name in [n for n in names if n != glm]:
+                shares = budget.allocations()
+                self.assertLessEqual(shares[glm], 30)
+                self.assertTrue(all(1 <= n <= 80 for n in shares.values()))
+                self.assertEqual(sum(shares.values()), min(budget.total, 30 + 80 * (len(shares) - 1)))
+                budget.finish(name)
+            self.assertEqual(budget.share(glm), 30)
+        single = zero_shot.ConcurrencyBudget([glm], 80)
+        self.assertEqual(single.share(glm), 30)
+        self.assertEqual(zero_shot.ConcurrencyBudget([glm], 5).share(glm), 5)
         with self.assertRaises(ValueError):
             zero_shot.ConcurrencyBudget(names, 81)
 

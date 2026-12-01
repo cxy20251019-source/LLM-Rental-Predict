@@ -69,6 +69,7 @@ def add_prediction_arguments(parser, *, few_shot=False, direct=False, synthetic=
         f"{example_title}\n{example_list}\n\n"
         + ("虚构联调仅使用北京标签的 20 条固定测试房源。" if synthetic else "城市用空格分隔，默认北京、上海和西安。")
         + "默认预测整个测试集，续跑只补齐所选模型的空白结果。"
+        + ("省略 --shots 时依次运行所有非零 shot。" if few_shot else "")
     )
     parser.add_argument("--city", dest="cities", nargs="+",
                         choices=("北京",) if synthetic else CITIES,
@@ -87,7 +88,7 @@ def add_prediction_arguments(parser, *, few_shot=False, direct=False, synthetic=
     selection.add_argument("--models", nargs="+", choices=MODEL_ALIASES, help="填写模型简称，多项用空格分隔")
     selection.add_argument("--all-models", action="store_true", help="调用全部配置的模型")
     if few_shot:
-        parser.add_argument("--shots", type=int, choices=SHOTS[1:], required=True, help="每条测试房源的参考示例数量")
+        parser.add_argument("--shots", type=int, choices=SHOTS[1:], default=None, help="参考示例数量；省略时依次运行 1、5、10、20-shot")
 
 
 def main(argv: list[str] | None = None, *, zero_shot_only=False, few_shot_only=False) -> int:

@@ -18,7 +18,7 @@ if __name__ == "__main__":
 
 from openai import APIError, APIStatusError
 
-from _01_config import CITIES, CONCURRENCY, DATA_PATH, FEATURE_COLUMNS, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODELS, RESULTS_DIR
+from _01_config import CITIES, CONCURRENCY, DATA_PATH, FEATURE_COLUMNS, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODEL_CONCURRENCY_CAPS, MODELS, RESULTS_DIR
 from _02_src._01_data_loader import ID_COLUMN, load_city_data, split_data
 from _02_src._03_prompt_builder import build_prompt
 from _02_src._04_llm_client import StreamInterruptedError, create_client, format_api_error, parse_completion, predict_rent_with_retry
@@ -98,8 +98,23 @@ class ConcurrencyBudget:
         self.changed = asyncio.Event()
 
     def share(self, name):
-        quotient, remainder = divmod(self.total, len(self.active))
-        return min(MAX_MODEL_CONCURRENCY, quotient + int(self.active.index(name) < remainder))
+        return self.allocations()[name]
+
+    def allocations(self):
+        """逐轮公平分配，达到专属上限的模型退出分配，余量给其他模型。"""
+        shares = dict.fromkeys(self.active, 0)
+        remaining = self.total
+        while remaining:
+            eligible = [name for name in self.active
+                        if shares[name] < MODEL_CONCURRENCY_CAPS.get(name, MAX_MODEL_CONCURRENCY)]
+            if not eligible:
+                break
+            for name in eligible:
+                if not remaining:
+                    break
+                shares[name] += 1
+                remaining -= 1
+        return shares
 
     def finish(self, name):
         self.active.remove(name)
@@ -225,8 +240,9 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
     if any(value is not None and value <= 0 for value in (limit, pause_output_tokens, timeout_seconds)):
         raise ValueError("limit、Token 阈值和超时必须为正数")
     budget = ConcurrencyBudget((model["name"] for model in models), concurrency)
-    print(f"每模型初始并发 {concurrency}，单模型硬上限 {MAX_MODEL_CONCURRENCY}，"
-          f"本轮总并发上限 {budget.total}（滚动并发、动态重分配）", flush=True)
+    initial = "、".join(f"{name}={share}" for name, share in budget.allocations().items())
+    print(f"每模型初始预算 {concurrency}，普通模型硬上限 {MAX_MODEL_CONCURRENCY}，GLM 硬上限 30，"
+          f"本轮总并发预算 {budget.total}（滚动并发、动态重分配）：{initial}", flush=True)
     experiment = "zero_shot" if shots == 0 else f"{strategy}_{shots}_shot"
     log_path = None if test_layout else Path(results_dir) / "logs" / f"{experiment}_failures.jsonl"
     city_runs = {}

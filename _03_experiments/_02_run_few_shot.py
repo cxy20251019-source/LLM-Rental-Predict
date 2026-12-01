@@ -84,12 +84,23 @@ async def run_few_shot(
 
 
 async def run_few_shot_experiment(
-    *, shots, data_path=DATA_PATH, results_dir=RESULTS_DIR, dry_run=False,
+    *, shots=None, data_path=DATA_PATH, results_dir=RESULTS_DIR, dry_run=False,
     model_names=None, cities=None, limit=None, concurrency=CONCURRENCY,
     max_retries=MAX_RETRIES, pause_output_tokens=None, timeout_seconds=None,
     expected_sizes=(1200, 400, 400),
 ):
-    """正式实验：所选城市全部测试集，使用与 Zero-shot 相同的模型及执行参数。"""
+    """正式实验：默认依次运行全部非零 shot，单轮完成后再开始下一轮。"""
+    if shots is None:
+        for k in SHOTS[1:]:
+            if not await run_few_shot_experiment(
+                shots=k, data_path=data_path, results_dir=results_dir, dry_run=dry_run,
+                model_names=model_names, cities=cities, limit=limit, concurrency=concurrency,
+                max_retries=max_retries, pause_output_tokens=pause_output_tokens,
+                timeout_seconds=timeout_seconds, expected_sizes=expected_sizes,
+            ):
+                print(f"{k}-shot 未完成，暂停后续 shot；以原参数续跑即可。", flush=True)
+                return False
+        return True
     names = set(model_names) if model_names is not None else {m["name"] for m in MODELS}
     models = tuple(m for m in MODELS if m["name"] in names)
     requested = set(cities) if cities is not None else set(CITIES)
