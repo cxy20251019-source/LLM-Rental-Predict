@@ -138,6 +138,7 @@ class TestResultWriter(unittest.TestCase):
                 writer.save()
         self.assertFalse(writer.path.exists())
         self.assertEqual(list(writer.path.parent.glob("*.xlsx")), [])
+        self.assertFalse(writer.export_cache.exists())
         writer.workbook.close()
 
         resumed = self.writer(journal=True)
@@ -176,7 +177,8 @@ class TestResultWriter(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 writer.write_prediction("001", self.model, 2600)
             self.assertEqual(replace.call_count, 4)
-        recovery = [p for p in writer.path.parent.glob("*.xlsx") if p != writer.path]
+        self.assertEqual(list(writer.path.parent.glob("*.xlsx")), [writer.path])
+        recovery = list(writer.export_cache.glob("*.xlsx"))
         self.assertEqual(len(recovery), 1)
         with load_workbook_context(recovery[0]) as sheet:
             self.assertEqual(sheet.cell(2, writer.headers.index(self.model) + 1).value, 2600)

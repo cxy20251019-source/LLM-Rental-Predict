@@ -5,7 +5,7 @@ import asyncio
 import shlex
 import sys
 
-from _01_config import CITIES, CONCURRENCY, DATA_PATH, MAX_RETRIES, MODEL_ALIASES
+from _01_config import CITIES, CONCURRENCY, DATA_PATH, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODEL_ALIASES
 from _02_src._01_data_loader import fix_data
 from _03_experiments._01_run_zero_shot import run_zero_shot
 
@@ -74,8 +74,8 @@ def main(argv: list[str] | None = None, *, zero_shot_only: bool = False) -> int:
     zero_shot.add_argument("--city", dest="cities", nargs="+", choices=CITIES, help="选择城市，多项用空格分隔，默认三城")
     zero_shot.add_argument("--dry-run", action="store_true", help="本地预检所选城市、模型和提示词")
     zero_shot.add_argument("--limit", type=int, choices=range(1, 6), metavar="1-5", help="每个城市、模型最多处理 N 条待预测房源")
-    zero_shot.add_argument("--concurrency", type=int, choices=range(1, CONCURRENCY + 1), default=CONCURRENCY,
-                           help="每模型初始滚动并发额度（默认 5）；总额度固定，完成的模型将额度分给其余模型")
+    zero_shot.add_argument("--concurrency", type=int, choices=range(1, MAX_MODEL_CONCURRENCY + 1), default=CONCURRENCY,
+                           help=f"每模型初始滚动并发额度（默认 {CONCURRENCY}）；动态分配，单模型最多 {MAX_MODEL_CONCURRENCY}")
     zero_shot.add_argument("--max-retries", type=int, choices=range(MAX_RETRIES + 1), default=MAX_RETRIES)
     zero_shot.add_argument("--pause-output-tokens", type=int, help="输出超阈值后停止派发，保存已在途请求并暂停该模型")
     zero_shot.add_argument("--timeout-seconds", type=int, help="单次请求超时秒数")

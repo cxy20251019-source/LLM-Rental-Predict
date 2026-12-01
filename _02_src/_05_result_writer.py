@@ -74,6 +74,8 @@ class ResultWriter:
                  split="test", results_dir=RESULTS_DIR, *, test_layout=False, prompts=None,
                  model_names=None, journal=False):
         self.path = result_path(city, shots, strategy, split, results_dir, test_layout=test_layout)
+        # 同一结果根目录的专用缓存，避免在城市结果目录生成临时 Excel。
+        self.export_cache = Path(results_dir) / '.excel_export'
         self.model_names = tuple(model["name"] for model in MODELS) if model_names is None else tuple(model_names)
         base_headers = (ID_COLUMN, TRUE_RENT_COLUMN, *self.model_names)
         self.headers = (*base_headers, PROMPT_COLUMN) if prompts is not None else base_headers
@@ -330,11 +332,16 @@ class ResultWriter:
         self._dirty = True
 
     def save(self):
-        """先写同目录临时文件，再原子替换，避免保存中断破坏旧结果。"""
+        """在专用缓存中暂存，原子替换正式表；正式实验失败时由 SQLite 恢复。"""
         if not self._dirty:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=self.path.parent, suffix=".xlsx", delete=False) as tmp:
+        self.export_cache.mkdir(parents=True, exist_ok=True)
+        # 正式实验的预测均已入 SQLite；暂存文件使用非 Excel 后缀。
+        # 独立旧接口没有 SQLite，仍保留失败快照，但只放入缓存目录。
+        suffix = ".tmp" if self.journal_path is not None else ".xlsx"
+        with NamedTemporaryFile(dir=self.export_cache, prefix=f"{self.path.parent.name}_{self.path.stem}_",
+                                suffix=suffix, delete=False) as tmp:
             temp_path = Path(tmp.name)
         keep_recovery = False
         try:
@@ -366,3 +373,7 @@ class ResultWriter:
         finally:
             if not keep_recovery:
                 temp_path.unlink(missing_ok=True)
+            try:
+                self.export_cache.rmdir()  # 空缓存目录不保留；其他写入者正在使用时跳过。
+            except OSError:
+                pass

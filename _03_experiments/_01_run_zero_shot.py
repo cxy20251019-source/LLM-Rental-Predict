@@ -18,7 +18,7 @@ if __name__ == "__main__":
 
 from openai import APIError, APIStatusError
 
-from _01_config import CITIES, CONCURRENCY, DATA_PATH, FEATURE_COLUMNS, MAX_RETRIES, MODELS, RESULTS_DIR
+from _01_config import CITIES, CONCURRENCY, DATA_PATH, FEATURE_COLUMNS, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODELS, RESULTS_DIR
 from _02_src._01_data_loader import ID_COLUMN, load_city_data, split_data
 from _02_src._03_prompt_builder import build_prompt
 from _02_src._04_llm_client import StreamInterruptedError, create_client, parse_completion, predict_rent_with_retry
@@ -90,15 +90,16 @@ class ConcurrencyBudget:
 
     def __init__(self, names, initial_per_model):
         self.active = list(names)
-        if not self.active or len(set(self.active)) != len(self.active) or initial_per_model < 1:
-            raise ValueError("并发预算要求模型唯一且初始额度为正")
+        if (not self.active or len(set(self.active)) != len(self.active)
+                or not 1 <= initial_per_model <= MAX_MODEL_CONCURRENCY):
+            raise ValueError(f"并发预算要求模型唯一且初始额度在 1–{MAX_MODEL_CONCURRENCY} 内")
         self.total = len(self.active) * initial_per_model
         self.slots = asyncio.Semaphore(self.total)
         self.changed = asyncio.Event()
 
     def share(self, name):
         quotient, remainder = divmod(self.total, len(self.active))
-        return quotient + int(self.active.index(name) < remainder)
+        return min(MAX_MODEL_CONCURRENCY, quotient + int(self.active.index(name) < remainder))
 
     def finish(self, name):
         self.active.remove(name)
@@ -218,12 +219,13 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
     models = tuple(models)
     if not prepared or not models:
         raise ValueError("至少选择一个城市和模型")
-    if not 1 <= concurrency <= CONCURRENCY or not 0 <= max_retries <= MAX_RETRIES:
+    if not 1 <= concurrency <= MAX_MODEL_CONCURRENCY or not 0 <= max_retries <= MAX_RETRIES:
         raise ValueError("并发数或重试次数超出配置范围")
     if any(value is not None and value <= 0 for value in (limit, pause_output_tokens, timeout_seconds)):
         raise ValueError("limit、Token 阈值和超时必须为正数")
     budget = ConcurrencyBudget((model["name"] for model in models), concurrency)
-    print(f"每模型初始并发 {concurrency}，本轮总并发上限 {budget.total}（滚动并发、动态重分配）", flush=True)
+    print(f"每模型初始并发 {concurrency}，单模型硬上限 {MAX_MODEL_CONCURRENCY}，"
+          f"本轮总并发上限 {budget.total}（滚动并发、动态重分配）", flush=True)
     log_path = None if test_layout else Path(results_dir) / "logs" / "zero_shot_failures.jsonl"
     city_runs = {}
     tasks = []
