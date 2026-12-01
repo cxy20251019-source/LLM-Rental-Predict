@@ -1,0 +1,209 @@
+"""离线验证正式 zero-shot 的测试集边界与断点续跑。"""
+
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pandas as pd
+from openpyxl import Workbook, load_workbook
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import _03_main as main_entry
+from _01_config import CITIES, CITY_DIRS, MODELS, SPLITS
+from _02_src._01_data_loader import load_data
+from _02_src._05_result_writer import ResultWriter
+from _03_experiments import _01_run_zero_shot as zero_shot
+
+
+def _create_fixture(path):
+    features = {
+        "房屋类型": "1室1厅1卫", "标签": "精装", "租赁方式": "整租", "面积": "45㎡",
+        "楼层": "低楼层/12层", "用电": "民电", "用水": "民水", "采暖": "集中供暖",
+        "朝向": "南", "电梯": "有", "配套设置": "空调,床",
+    }
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    try:
+        for city in CITIES:
+            for split, suffix in SPLITS.items():
+                marker = f"{split.upper()}-ONLY"
+                row = {
+                    "房源编号": f"{CITY_DIRS[city]}-{marker}",
+                    "租金": 98273,
+                    "标题": f"整租·{marker}小区 1室1厅 南",
+                    **features,
+                }
+                sheet = workbook.create_sheet(f"{city}_{suffix}")
+                sheet.append(list(row))
+                sheet.append(list(row.values()))
+        workbook.save(path)
+    finally:
+        workbook.close()
+
+
+class TestZeroShot(unittest.IsolatedAsyncioTestCase):
+    async def test_only_selected_cities_and_models_fill_blank_predictions(self):
+        with TemporaryDirectory() as directory:
+            dataset = Path(directory) / "splits.xlsx"
+            results = Path(directory) / "results"
+            _create_fixture(dataset)
+            first_model, other_model, second_model = (model["name"] for model in MODELS[:3])
+            selected = (first_model, second_model)
+            selected_cities = ("北京", "西安")
+            data = load_data("北京", "test", path=dataset)
+            writer = ResultWriter("北京", data, shots=0, results_dir=results)
+            try:
+                writer.write_prediction("Beijing-TEST-ONLY", first_model, 5200)
+                writer.write_prediction("Beijing-TEST-ONLY", other_model, 4200)
+            finally:
+                writer.workbook.close()
+
+            predict = AsyncMock(return_value=3500.0)
+            with (
+                patch.object(pd, "read_excel", wraps=pd.read_excel) as read_excel,
+                patch.object(zero_shot, "create_client", return_value=MagicMock()) as create_client,
+                patch.object(zero_shot, "predict_rent_with_retry", predict),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertTrue(await zero_shot.run_zero_shot(
+                    data_path=dataset, results_dir=results, model_names=selected, cities=selected_cities,
+                ))
+            self.assertEqual([call.kwargs["sheet_name"] for call in read_excel.call_args_list], ["北京_测试", "西安_测试"])
+            self.assertCountEqual([call.args[0]["name"] for call in create_client.call_args_list], selected)
+            self.assertCountEqual(
+                [call.args[1]["name"] for call in predict.await_args_list],
+                [first_model] * (len(selected_cities) - 1) + [second_model] * len(selected_cities),
+            )
+
+            self.assertFalse((results / "predictions" / "Shanghai").exists())
+            for city in selected_cities:
+                city_dir = CITY_DIRS[city]
+                expected = dict.fromkeys(selected, 3500)
+                if city_dir == "Beijing":
+                    expected.update({first_model: 5200, other_model: 4200})
+                path = results / "predictions" / city_dir / "0_shot.xlsx"
+                workbook = load_workbook(path, read_only=True)
+                try:
+                    values = list(workbook.active.values)[1]
+                    self.assertEqual(values[2:], tuple(expected.get(model["name"]) for model in MODELS))
+                finally:
+                    workbook.close()
+
+    async def test_missing_test_sheet_stops_before_predictions(self):
+        with TemporaryDirectory() as directory:
+            dataset = Path(directory) / "splits.xlsx"
+            results = Path(directory) / "results"
+            _create_fixture(dataset)
+            workbook = load_workbook(dataset)
+            try:
+                del workbook["西安_测试"]
+                workbook.save(dataset)
+            finally:
+                workbook.close()
+
+            with patch.object(zero_shot, "create_client") as create_client:
+                with self.assertRaisesRegex(ValueError, "西安_测试"):
+                    await zero_shot.run_zero_shot(data_path=dataset, results_dir=results)
+                create_client.assert_not_called()
+            self.assertFalse(results.exists())
+
+    async def test_only_test_rows_are_read_and_predicted(self):
+        with TemporaryDirectory() as directory:
+            dataset = Path(directory) / "splits.xlsx"
+            results = Path(directory) / "results"
+            _create_fixture(dataset)
+            client = MagicMock()
+            predict = AsyncMock(return_value=3500.0)
+            with (
+                patch.object(pd, "read_excel", wraps=pd.read_excel) as read_excel,
+                patch.object(zero_shot, "create_client", return_value=client) as create_client,
+                patch.object(zero_shot, "predict_rent_with_retry", predict),
+            ):
+                expected_sheets = [f"{city}_测试" for city in CITIES]
+                await zero_shot.run_zero_shot(data_path=dataset, results_dir=results, dry_run=True)
+                self.assertEqual([call.kwargs["sheet_name"] for call in read_excel.call_args_list], expected_sheets)
+                self.assertFalse(results.exists())
+                create_client.assert_not_called()
+                predict.assert_not_awaited()
+
+                read_excel.reset_mock()
+                console = StringIO()
+                with redirect_stdout(console):
+                    self.assertTrue(await zero_shot.run_zero_shot(data_path=dataset, results_dir=results))
+                progress = console.getvalue()
+                for city in CITIES:
+                    for model in MODELS:
+                        label = f"{city} / {model['name']}"
+                        self.assertIn(f"{label} 开始预测，已保存 0/1 条", progress)
+                        self.assertIn(f"{label} 已保存 1/1 条", progress)
+                self.assertIn("Zero-shot 所选模型的预测已全部保存", progress)
+                self.assertEqual([call.kwargs["sheet_name"] for call in read_excel.call_args_list], expected_sheets)
+                self.assertEqual(predict.await_count, len(CITIES) * len(MODELS))
+                for call in predict.await_args_list:
+                    prompt = call.args[2]
+                    self.assertIn("TEST-ONLY小区", prompt)
+                    for excluded in ("TRAIN-ONLY", "VALIDATION-ONLY", "参考房源", "98273"):
+                        self.assertNotIn(excluded, prompt)
+
+                for city_dir in CITY_DIRS.values():
+                    path = results / "predictions" / city_dir / "0_shot.xlsx"
+                    workbook = load_workbook(path, read_only=True)
+                    try:
+                        rows = list(workbook.active.values)[1:]
+                        self.assertEqual(rows, [(f"{city_dir}-TEST-ONLY", 98273) + (3500,) * len(MODELS)])
+                    finally:
+                        workbook.close()
+
+                predict.reset_mock()
+                create_client.reset_mock()
+                self.assertTrue(await zero_shot.run_zero_shot(data_path=dataset, results_dir=results))
+                create_client.assert_not_called()
+                predict.assert_not_awaited()
+
+
+class TestZeroShotCommand(unittest.TestCase):
+    def test_direct_run_explains_parameters_before_prompting_and_retries_invalid_input(self):
+        console = StringIO()
+        entered = iter(("--models qwen --city 成都 --dry-run", "--models qwen --city 北京 --dry-run"))
+
+        def read_input(_):
+            self.assertIn("模型简称与实际模型", console.getvalue())
+            self.assertIn("--models qwen --city 北京 --dry-run", console.getvalue())
+            return next(entered)
+
+        with (
+            patch("builtins.input", side_effect=read_input) as prompt,
+            patch.object(main_entry, "run_zero_shot", new_callable=AsyncMock, return_value=True) as run,
+            redirect_stdout(console),
+            redirect_stderr(StringIO()),
+        ):
+            self.assertEqual(main_entry.main([], zero_shot_only=True), 0)
+
+        self.assertEqual(prompt.call_count, 2)
+        qwen = next(model["name"] for model in MODELS if model["api_key_env"] == "QWEN_API_KEY")
+        run.assert_awaited_once_with(model_names=[qwen], cities=["北京"], dry_run=True)
+
+    def test_blank_console_input_exits_before_prediction(self):
+        with (
+            patch("builtins.input", return_value=""),
+            patch.object(main_entry, "run_zero_shot", new_callable=AsyncMock) as run,
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(main_entry.main([], zero_shot_only=True), 0)
+            run.assert_not_called()
+
+    def test_formal_command_requires_model_selection(self):
+        with (
+            patch.object(sys, "argv", ["_03_main.py", "zero-shot"]),
+            patch.object(main_entry, "run_zero_shot", new_callable=AsyncMock) as run,
+            redirect_stderr(StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as error:
+                main_entry.main()
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
