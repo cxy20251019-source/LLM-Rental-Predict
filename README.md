@@ -30,7 +30,7 @@ python _03_main.py zero-shot --models qwen hunyuan --city 北京 西安
 python _03_main.py zero-shot --all-models
 ```
 
-可选模型简称：`openai`、`glm`、`deepseek`、`qwen`、`hunyuan`。城市默认三城。`--limit 1-5` 限制每个城市、每个模型待预测条数，省略即处理全部空白。`--concurrency` 为每个模型独立的并发上限（默认 5，五模型合计最多 25；仍为单 Python 进程）。如遇限流，可降低该参数，`--max-retries` 控制额外重试，`--timeout-seconds` 控制单次超时，`--pause-output-tokens` 在收到超阈值的响应后保存本批并暂停该模型，不是硬性预算或生成限制。
+可选模型简称：`openai`、`glm`、`deepseek`、`qwen`、`hunyuan`。城市默认三城。`--limit 1-5` 限制每个城市、每个模型待预测条数，省略即处理全部空白。`--concurrency` 为每模型初始并发额度（默认 5，总上限 = 所选模型数 × 该值；仍为单 Python 进程）。模型完成、无待预测数据或因 API 错误暂停后，额度在剩余模型下一批请求时平均重分配；例如五模型总上限 25，最后一个模型最多可并发 25。厂商限流仍可能发生，如遇限流可降低初始额度或单独运行模型。`--max-retries` 控制额外重试，`--timeout-seconds` 控制单次超时，`--pause-output-tokens` 在收到超阈值的响应后保存本批并暂停该模型，不是硬性预算或生成限制。
 
 PyCharm 直接运行 `_03_experiments/_01_run_zero_shot.py` 会显示交互参数说明，例如输入 `--models qwen --city 北京 --dry-run`，回车执行；空行退出。
 

@@ -65,7 +65,7 @@ MODEL_ALIASES = {
 }
 LLM_TIMEOUT = 60.0  # 单次 API 请求超时（秒）
 RANDOM_SEED = 42
-CONCURRENCY = 5  # 每个模型独立的并发请求上限（五模型合计最多 25）
+CONCURRENCY = 5  # 每模型初始额度；固定总额度 = 所选模型数 × 初始额度，动态重分配
 MAX_RETRIES = 3  # API 首次请求失败后的额外重试次数
 RETRY_BASE_DELAY = 2.0  # API 指数退避：2、4、8 秒
 SAVE_MAX_RETRIES = 3  # Excel 被占用时的额外保存重试次数

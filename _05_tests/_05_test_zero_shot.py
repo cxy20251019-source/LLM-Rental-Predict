@@ -98,6 +98,78 @@ class TestZeroShot(unittest.IsolatedAsyncioTestCase):
             finally:
                 book.close()
 
+    async def test_completed_model_releases_budget_to_remaining_model(self):
+        with TemporaryDirectory() as directory:
+            results = Path(directory) / "results"
+            models = MODELS[:2]
+            first, second = (model["name"] for model in models)
+            ids = [f"synthetic-{i}" for i in range(8)]
+            data = pd.DataFrame({"房源编号": ids, "租金": [2500] * len(ids)})
+            prompts = {house_id: f"虚构房源 {house_id}" for house_id in ids}
+            # 第一个模型只剩两条，第二个模型还剩八条。
+            writer = ResultWriter("北京", data, results_dir=results, prompts=prompts)
+            try:
+                for house_id in ids[:-2]:
+                    writer.write_prediction(house_id, first, 3000)
+            finally:
+                writer.workbook.close()
+
+            released = asyncio.Event()
+            active = Counter()
+            peak = Counter()
+            calls = Counter()
+            total_peak = 0
+            finish = zero_shot.ConcurrencyBudget.finish
+
+            def observe_finish(budget, name):
+                finish(budget, name)
+                if name == first:
+                    released.set()
+
+            async def predict(client, model, prompt, **kwargs):
+                nonlocal total_peak
+                name = model["name"]
+                active[name] += 1
+                calls[name] += 1
+                peak[name] = max(peak[name], active[name])
+                total_peak = max(total_peak, sum(active.values()))
+                try:
+                    if name == second:
+                        await released.wait()
+                    # 让同一批任务有机会同时进入请求。
+                    await asyncio.sleep(0)
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="3500"))],
+                        usage=None, model=model["model"], id=None,
+                    )
+                finally:
+                    active[name] -= 1
+
+            with (
+                patch.object(zero_shot.ConcurrencyBudget, "finish", observe_finish),
+                patch.object(zero_shot, "create_client", side_effect=lambda model: MagicMock(base_url=model["base_url"])),
+                patch.object(zero_shot, "predict_rent_with_retry", side_effect=predict),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertTrue(await asyncio.wait_for(zero_shot.run_prepared_zero_shot(
+                    {"北京": (data, prompts)}, models, results_dir=results, concurrency=2,
+                ), timeout=10))
+            self.assertEqual(calls, {first: 2, second: 8})
+            self.assertEqual(peak[first], 2)
+            self.assertEqual(peak[second], 4)
+            self.assertLessEqual(total_peak, 4)
+
+    async def test_budget_distributes_remainder_and_preserves_total(self):
+        names = [model["name"] for model in MODELS]
+        budget = zero_shot.ConcurrencyBudget(names, 5)
+        for count in range(5, 0, -1):
+            shares = [budget.share(name) for name in budget.active]
+            self.assertEqual(len(shares), count)
+            self.assertEqual(sum(shares), 25)
+            self.assertLessEqual(max(shares) - min(shares), 1)
+            budget.finish(budget.active[0])
+        self.assertEqual(budget.active, [])
+
     async def test_only_selected_cities_and_models_fill_blank_predictions(self):
         with TemporaryDirectory() as directory:
             dataset = Path(directory) / "splits.xlsx"
