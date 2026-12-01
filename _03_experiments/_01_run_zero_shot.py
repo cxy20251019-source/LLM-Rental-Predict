@@ -214,8 +214,8 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
 
 async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, test_layout=False,
                                  limit=None, concurrency=CONCURRENCY, max_retries=MAX_RETRIES,
-                                 pause_output_tokens=None, timeout_seconds=None):
-    """共享执行器：初始每模型并发额度相同，退出后动态重分配；limit 按城市、模型分别计。"""
+                                 pause_output_tokens=None, timeout_seconds=None, shots=0, strategy=None):
+    """共享执行器：兼容 zero-shot 与 few-shot；保留原有并发、重试及续跑逻辑。"""
     models = tuple(models)
     if not prepared or not models:
         raise ValueError("至少选择一个城市和模型")
@@ -226,15 +226,17 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
     budget = ConcurrencyBudget((model["name"] for model in models), concurrency)
     print(f"每模型初始并发 {concurrency}，单模型硬上限 {MAX_MODEL_CONCURRENCY}，"
           f"本轮总并发上限 {budget.total}（滚动并发、动态重分配）", flush=True)
-    log_path = None if test_layout else Path(results_dir) / "logs" / "zero_shot_failures.jsonl"
+    experiment = "zero_shot" if shots == 0 else f"{strategy}_{shots}_shot"
+    log_path = None if test_layout else Path(results_dir) / "logs" / f"{experiment}_failures.jsonl"
     city_runs = {}
     tasks = []
     with ExitStack() as locks:
         try:
             for city in prepared:
-                locks.enter_context(result_lock(result_path(city, results_dir=results_dir, test_layout=test_layout)))
+                locks.enter_context(result_lock(result_path(city, shots=shots, strategy=strategy,
+                                                            results_dir=results_dir, test_layout=test_layout)))
             for city, (data, prompts) in prepared.items():
-                writer = ResultWriter(city, data, shots=0, split="test", results_dir=results_dir,
+                writer = ResultWriter(city, data, shots=shots, strategy=strategy, split="test", results_dir=results_dir,
                                       test_layout=test_layout, prompts=prompts, journal=True)
                 city_runs[city] = writer, prompts
                 print(f"{city} 结果表 {writer.path}", flush=True)
@@ -255,7 +257,8 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
                 total = len(prompts) * len(models)
                 missing = sum(len(writer.pending_ids(model["name"])) for model in models)
                 print(f"{city} 已保存 {total - missing}/{total} 条预测", flush=True)
-            print("Zero-shot 本轮所选任务已完成" if completed else "Zero-shot 有未完成任务，可续跑", flush=True)
+            label = "Zero-shot" if shots == 0 else f"{strategy} {shots}-shot"
+            print(f"{label} 本轮所选任务已完成" if completed else f"{label} 有未完成任务，可续跑", flush=True)
             return completed
         finally:
             for task in tasks:
