@@ -1,5 +1,10 @@
 """按城市、策略和 shots 保存预测 Excel，支持单写入者与断点续跑。"""
+import hashlib
 import json
+import sqlite3
+import uuid
+from contextlib import closing
+from io import BytesIO
 import math
 import os
 import time
@@ -18,6 +23,7 @@ from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN
 TRUE_RENT_COLUMN = "真实租金"
 PROMPT_COLUMN = "提示词"
 ATTEMPTS_SHEET = "attempts"
+JOURNAL_SHEET = "_journal_ids"
 ATTEMPT_HEADERS = (
     ID_COLUMN, "模型", "请求模型 ID", "配置指纹", "预测租金", "状态",
     "返回模型 ID", "响应 ID", "结束原因", "输入 Token", "缓存命中 Token",
@@ -66,7 +72,7 @@ class ResultWriter:
 
     def __init__(self, city, data: pd.DataFrame, shots=0, strategy=None,
                  split="test", results_dir=RESULTS_DIR, *, test_layout=False, prompts=None,
-                 model_names=None):
+                 model_names=None, journal=False):
         self.path = result_path(city, shots, strategy, split, results_dir, test_layout=test_layout)
         self.model_names = tuple(model["name"] for model in MODELS) if model_names is None else tuple(model_names)
         base_headers = (ID_COLUMN, TRUE_RENT_COLUMN, *self.model_names)
@@ -94,11 +100,13 @@ class ResultWriter:
                     raise ValueError("提示词必须是非空文本，且不得超过 Excel 单元格长度限制")
 
         self._dirty = False
+        self.journal_path = self.path.with_suffix('.sqlite3') if journal else None
         self._rows = {}
         self._columns = {name: i for i, name in enumerate(self.headers, start=1)}
         migrate_prompts = False
         if self.path.exists():
-            self.workbook = load_workbook(self.path)
+            # 先读入内存并关闭操作系统文件句柄，避免 Windows 自身文件锁。
+            self.workbook = load_workbook(BytesIO(self.path.read_bytes()))
             self.sheet = self.workbook.active
             old_headers = tuple(cell.value for cell in self.sheet[1])
             if shots == 0:
@@ -157,7 +165,41 @@ class ResultWriter:
                 ):
                     cell.comment = Comment("旧预测对应的提示词由当前模板重新生成，未核验与原请求完全一致。", "ResultWriter")
             self._dirty = True
-        self.save()
+        if self.journal_path is not None:
+            signature = hashlib.sha256(json.dumps(
+                [list(self.headers), sorted(expected.items()),
+                 sorted(prompts.items()) if prompts is not None else None],
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+            self._open_journal(signature)
+        else:
+            self.save()
+
+    def _open_journal(self, signature):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.journal_path)) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)")
+            old = db.execute("SELECT value FROM metadata WHERE key='signature'").fetchone()
+            if old is not None and old[0] != signature:
+                raise ValueError(f"SQLite 历史数据、提示词或模型列与当前实验不一致：{self.journal_path}")
+            db.execute("INSERT OR IGNORE INTO metadata VALUES ('signature', ?)", (signature,))
+            events = db.execute("SELECT event_id, payload FROM events ORDER BY seq").fetchall()
+        applied = set()
+        if JOURNAL_SHEET in self.workbook.sheetnames:
+            applied = {row[0] for row in self.workbook[JOURNAL_SHEET].iter_rows(values_only=True)}
+        for event_id, payload in events:
+            if event_id not in applied:
+                self._apply_attempt(json.loads(payload), event_id)
+
+    def _journal_attempt(self, payload):
+        event_id = uuid.uuid4().hex
+        with closing(sqlite3.connect(self.journal_path)) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("INSERT INTO events (event_id, payload) VALUES (?, ?)",
+                       (event_id, json.dumps(payload, ensure_ascii=True, allow_nan=False)))
+        return event_id
 
     def _update_legacy_model_headers(self, old_headers, base_headers):
         """更新旧模型空列；旧模型有预测时停止，防止改名后混入实验。"""
@@ -229,19 +271,20 @@ class ResultWriter:
             print(f"{model_name} 有 {len(legacy)} 条历史预测缺少配置记录，保留原值但无法核验来源。", flush=True)
 
     def write_attempt(self, house_id, model, config_id, *, status, rent=None, response=None):
-        """将原始输出、用量和有效预测一起保存，失败时保留空白预测。"""
+        """正式实验先提交 SQLite，再更新内存；独立调用仍支持立即导出 Excel。"""
+        house_id = str(house_id)
+        name = model["name"]
+        if house_id not in self._rows or name not in self.model_names:
+            raise ValueError(f"未知房源或模型：{house_id} / {name}")
+        if rent is not None:
+            rent = _positive_number(rent)
+            old = self.sheet.cell(self._rows[house_id], self._columns[name]).value
+            if old is not None and float(old) != rent:
+                raise ValueError(f"已有预测，不允许覆盖：{house_id} / {name}")
         choice = response.choices[0] if response is not None and response.choices else None
         usage = getattr(response, "usage", None)
-        if rent is not None:
-            self.write_prediction(house_id, model["name"], rent, save=False)
-        if ATTEMPTS_SHEET not in self.workbook.sheetnames:
-            sheet = self.workbook.create_sheet(ATTEMPTS_SHEET)
-            sheet.append(ATTEMPT_HEADERS)
-            sheet.freeze_panes = "C2"
-        else:
-            sheet = self.workbook[ATTEMPTS_SHEET]
-        sheet.append((
-            house_id, model["name"], model["model"], config_id, rent, status,
+        values = [
+            house_id, name, model["model"], config_id, rent, status,
             getattr(response, "model", None), getattr(response, "id", None),
             getattr(choice, "finish_reason", None),
             getattr(usage, "prompt_tokens", None),
@@ -249,10 +292,27 @@ class ResultWriter:
             getattr(usage, "completion_tokens", None),
             getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None),
             datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        ))
-        if response is not None:
-            # JSON 保留换行和控制字符。长回复分列，避免 Excel 截断原文。
-            content = json.dumps(choice.message.content if choice else None, ensure_ascii=True)
+        ]
+        raw = json.dumps(choice.message.content if choice else None, ensure_ascii=True) if response is not None else None
+        payload = {"values": values, "raw": raw}
+        event_id = self._journal_attempt(payload) if self.journal_path is not None else None
+        self._apply_attempt(payload, event_id)
+        if self.journal_path is None:
+            self.save()
+
+    def _apply_attempt(self, payload, event_id=None):
+        values, content = payload["values"], payload["raw"]
+        house_id, name, _, _, rent = values[:5]
+        if rent is not None:
+            self.write_prediction(house_id, name, rent, save=False)
+        if ATTEMPTS_SHEET not in self.workbook.sheetnames:
+            sheet = self.workbook.create_sheet(ATTEMPTS_SHEET)
+            sheet.append(ATTEMPT_HEADERS)
+            sheet.freeze_panes = "C2"
+        else:
+            sheet = self.workbook[ATTEMPTS_SHEET]
+        sheet.append(values)
+        if content is not None:
             for part, start in enumerate(range(0, len(content), 30000), 1):
                 column = len(ATTEMPT_HEADERS) + part
                 sheet.cell(1, column).value = f"原始输出 JSON（第 {part} 段）"
@@ -260,8 +320,14 @@ class ResultWriter:
         for cell in sheet[sheet.max_row]:
             if isinstance(cell.value, str):
                 cell.data_type = "s"
+        if event_id is not None:
+            if JOURNAL_SHEET not in self.workbook.sheetnames:
+                marker = self.workbook.create_sheet(JOURNAL_SHEET)
+                marker.sheet_state = "hidden"
+            else:
+                marker = self.workbook[JOURNAL_SHEET]
+            marker.append([event_id])
         self._dirty = True
-        self.save()
 
     def save(self):
         """先写同目录临时文件，再原子替换，避免保存中断破坏旧结果。"""
@@ -281,13 +347,18 @@ class ResultWriter:
                 except PermissionError as exc:
                     if attempt == SAVE_MAX_RETRIES:
                         # 临时表已完整写入：保留它，避免丢掉已付费的预测结果。
+                        detail = f"{exc!r}, winerror={getattr(exc, 'winerror', None)}"
+                        if self.journal_path is not None:
+                            raise PermissionError(
+                                f"Excel 导出失败，旧文件未改变；预测记录已提交 {self.journal_path}。{detail}"
+                            ) from exc
                         keep_recovery = True
                         raise PermissionError(
-                            f"结果表仍被占用。旧文件未改变；最新完整表已保存在 {temp_path}。"
-                            "请关闭 Excel/WPS/PyCharm 表格预览，核对后用该表替换原结果表，再续跑。"
+                            f"结果表替换失败。旧文件未改变；最新完整表已保存在 {temp_path}。"
+                            f"请检查文件权限、占用及原始异常：{detail}"
                         ) from exc
                     print(
-                        f"结果表暂时无法替换，请关闭 Excel/WPS 或表格预览。"
+                        f"结果表暂时无法替换（{exc!r}，winerror={getattr(exc, 'winerror', None)}）。"
                         f"{SAVE_RETRY_DELAY:g} 秒后重试保存（{attempt + 1}/{SAVE_MAX_RETRIES}）",
                         flush=True,
                     )

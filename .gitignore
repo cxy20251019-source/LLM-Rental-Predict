@@ -19,3 +19,8 @@ venv/
 
 /_05_tests/test_result/**/*.xlsx
 /_05_tests/test_result/**/*.log
+
+# Local prediction journals and old temporary recovery workbooks
+/_04_results/**/*.sqlite3*
+/_04_results/**/tmp*.xlsx
+/_05_tests/test_result/**/*.sqlite3*

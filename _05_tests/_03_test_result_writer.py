@@ -126,6 +126,33 @@ class TestResultWriter(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.writer(self.data.iloc[:2])
 
+    def test_journal_survives_locked_excel_and_replays_once(self):
+        writer = self.writer(journal=True)
+        model = next(model for model in MODELS if model["name"] == self.model)
+        writer.write_attempt("001", model, "config", status="成功", rent=2600)
+        writer.write_attempt("002", model, "config", status="APIConnectionError")
+        self.assertTrue(writer.journal_path.exists())
+        with patch("_02_src._05_result_writer.os.replace", side_effect=PermissionError("locked")), \
+             patch("_02_src._05_result_writer.time.sleep"):
+            with self.assertRaises(PermissionError):
+                writer.save()
+        self.assertFalse(writer.path.exists())
+        self.assertEqual(list(writer.path.parent.glob("*.xlsx")), [])
+        writer.workbook.close()
+
+        resumed = self.writer(journal=True)
+        self.assertEqual(resumed.pending_ids(self.model), ["002", "003"])
+        self.assertEqual(resumed.workbook["attempts"].max_row, 3)
+        resumed.save()
+        resumed.workbook.close()
+
+        again = self.writer(journal=True)
+        self.assertEqual(again.pending_ids(self.model), ["002", "003"])
+        self.assertEqual(again.workbook["attempts"].max_row, 3)
+        again.workbook.close()
+        with self.assertRaises(ValueError):
+            self.writer(self.data.assign(租金=[2501, 3500, 4500]), journal=True)
+
     def test_retry_save_only(self):
         writer = self.writer()
         import os

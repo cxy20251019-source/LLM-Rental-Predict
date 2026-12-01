@@ -119,20 +119,25 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
         _record_failure(log_path, name, "API 配置", "未配置密钥或地址")
         return False
 
-    async def request(house_id, prompts):
+    async def request(house_id, prompts, writer):
         response = None
+        rent = None
+        stop = False
         try:
             async with budget.slots:
                 response = await predict_rent_with_retry(
                     client, model, prompts[house_id], return_completion=True, max_retries=max_retries,
                 )
-            return house_id, response, parse_completion(response), "成功", False
+            rent, status = parse_completion(response), "成功"
         except APIStatusError as exc:
-            return house_id, None, None, f"HTTP {exc.status_code}", True
+            status, stop = f"HTTP {exc.status_code}", True
         except APIError as exc:
-            return house_id, None, None, type(exc).__name__, True
+            status, stop = type(exc).__name__, True
         except ValueError as exc:
-            return house_id, response, None, f"输出无效：{exc}" if response is not None else "请求无效", response is None
+            status, stop = (f"输出无效：{exc}" if response is not None else "请求无效"), response is None
+        # 响应一到达就持久化；不等待 as_completed 消费，也不在请求期间写 Excel。
+        writer.write_attempt(house_id, model, config_id, status=status, rent=rent, response=response)
+        return house_id, response, rent, status, stop
 
     complete = True
     async with client:
@@ -155,12 +160,11 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
                 batch_ids = ids[offset:offset + batch_size]
                 offset += len(batch_ids)
                 paused = False
-                batch = [asyncio.create_task(request(house_id, prompts))
+                batch = [asyncio.create_task(request(house_id, prompts, writer))
                          for house_id in batch_ids]
                 try:
                     for finished in asyncio.as_completed(batch):
                         house_id, response, rent, status, stop = await finished
-                        writer.write_attempt(house_id, model, config_id, status=status, rent=rent, response=response)
                         if rent is None:
                             complete = False
                             _record_failure(log_path, name, "预测", status, city=city, house_id=house_id)
@@ -205,7 +209,7 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
                 locks.enter_context(result_lock(result_path(city, results_dir=results_dir, test_layout=test_layout)))
             for city, (data, prompts) in prepared.items():
                 writer = ResultWriter(city, data, shots=0, split="test", results_dir=results_dir,
-                                      test_layout=test_layout, prompts=prompts)
+                                      test_layout=test_layout, prompts=prompts, journal=True)
                 city_runs[city] = writer, prompts
                 print(f"{city} 结果表 {writer.path}", flush=True)
             async def run_and_release(model):
@@ -232,8 +236,16 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            # 所有 API 任务已退出；此时同步导出不会阻塞其他模型的请求。
             for writer, _ in city_runs.values():
-                writer.workbook.close()
+                try:
+                    writer.save()
+                    print(f"Excel 已导出：{writer.path}", flush=True)
+                except OSError as exc:
+                    print(f"Excel 导出未完成：{exc}。已提交的预测可从 {writer.journal_path} 恢复；"
+                          "解决文件访问问题后以原参数续跑即可补导出。", file=sys.stderr, flush=True)
+                finally:
+                    writer.workbook.close()
 
 
 async def run_zero_shot(*, data_path=DATA_PATH, results_dir=RESULTS_DIR, dry_run=False,
