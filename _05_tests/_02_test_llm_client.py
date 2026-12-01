@@ -15,7 +15,7 @@ from openai import APIConnectionError, APIStatusError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _01_config import MODELS
-from _02_src._04_llm_client import StreamInterruptedError, parse_rent, predict_rent, predict_rent_with_retry, request_completion
+from _02_src._04_llm_client import StreamInterruptedError, format_api_error, parse_rent, predict_rent, predict_rent_with_retry, request_completion
 
 
 def chunk(content=None, finish=None, usage=None, reasoning=None, *, no_choices=False):
@@ -93,7 +93,7 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
 
     async def test_fixed_offline_model_options(self):
         expected = {
-            "OPENAI_API_KEY": {"tool_choice": "none"},
+            "OPENAI_API_KEY": {},
             "GLM_API_KEY": {},
             "DEEPSEEK_API_KEY": {"tool_choice": "none"},
             "QWEN_API_KEY": {"extra_body": {"enable_search": False}},
@@ -132,6 +132,20 @@ class TestLLMClient(unittest.IsolatedAsyncioTestCase):
                 client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
                 with self.assertRaises(ValueError):
                     await predict_rent(client, {"model": "mock"}, "test")
+
+    def test_api_error_details_and_secret_redaction(self):
+        request = httpx.Request("POST", "https://example.invalid")
+        body = {"error": {"code": "invalid_parameter", "param": "tool_choice",
+                          "message": "unsupported tool_choice; api_key=sk-testsecret123456"}}
+        exc = APIStatusError("bad request", response=httpx.Response(400, request=request), body=body)
+        result = format_api_error(exc, api_key="sk-testsecret123456")
+        self.assertIn("HTTP 400", result)
+        self.assertIn("param=tool_choice", result)
+        self.assertIn("unsupported tool_choice", result)
+        self.assertNotIn("sk-testsecret123456", result)
+        auth = APIStatusError("auth", response=httpx.Response(401, request=request),
+                              body={"error": {"message": "secret credential"}})
+        self.assertEqual(format_api_error(auth), "HTTP 401")
 
     async def test_retry_connection_error(self):
         error = APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))

@@ -21,7 +21,7 @@ from openai import APIError, APIStatusError
 from _01_config import CITIES, CONCURRENCY, DATA_PATH, FEATURE_COLUMNS, MAX_MODEL_CONCURRENCY, MAX_RETRIES, MODELS, RESULTS_DIR
 from _02_src._01_data_loader import ID_COLUMN, load_city_data, split_data
 from _02_src._03_prompt_builder import build_prompt
-from _02_src._04_llm_client import StreamInterruptedError, create_client, parse_completion, predict_rent_with_retry
+from _02_src._04_llm_client import StreamInterruptedError, create_client, format_api_error, parse_completion, predict_rent_with_retry
 from _02_src._05_result_writer import ResultWriter, result_path
 
 
@@ -136,7 +136,8 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
                 )
             rent, status = parse_completion(response), "成功"
         except APIStatusError as exc:
-            status, stop = f"HTTP {exc.status_code}", True
+            status = format_api_error(exc, api_key=getattr(client, "api_key", None), prompt=prompts[house_id])
+            stop = True
         except (APIError, StreamInterruptedError) as exc:
             status, stop = type(exc).__name__, True
         except ValueError as exc:

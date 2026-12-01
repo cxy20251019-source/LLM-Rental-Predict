@@ -5,8 +5,8 @@ ROOT = Path(__file__).resolve().parent
 # 用 python _03_main.py prepare-data 生成正式实验读取的楼层规范数据。
 DATA_PATH = ROOT / "_01_data" / "三城数据_楼层规范.xlsx"
 PROMPT_VERSION = "v2_geo"
-# 新旧特征实验必须分开，避免续跑混用历史预测。
-RESULTS_DIR = ROOT / "_04_results" / PROMPT_VERSION
+# 正式结果统一使用原目录；续跑由数据、提示词和配置指纹检查保护。
+RESULTS_DIR = ROOT / "_04_results"
 
 CITIES = ("北京", "上海", "西安")
 CITY_DIRS = {"北京": "Beijing", "上海": "Shanghai", "西安": "Xian"}
@@ -25,7 +25,8 @@ MODELS = (
         "api_key_env": "OPENAI_API_KEY",
         "base_url_env": "OPENAI_BASE_URL",
         "base_url": "https://api.openai.com/v1",
-        "request_options": {"tool_choice": "none"},
+        # 不提供 tools 时默认不调用工具；不传冗余 tool_choice，兼容中转接口。
+        "request_options": {},
     },
     {
         "name": "GLM-5.3-Flash",

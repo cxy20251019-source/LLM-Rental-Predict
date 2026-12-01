@@ -52,6 +52,35 @@ class StreamInterruptedError(RuntimeError):
     """流式响应在收到结束状态前中断，可以重试。"""
 
 
+def format_api_error(exc: APIStatusError, *, api_key=None, prompt=None):
+    """保留可诊断的错误摘要，避免记录完整请求、响应体、认证密钥。"""
+    status = f"HTTP {exc.status_code}"
+    body = exc.body
+    error = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(error, dict):
+        return status
+    fields = []
+    for name in ("code", "param", "message"):
+        value = error.get(name)
+        if not isinstance(value, (str, int)):
+            continue
+        # 认证/权限错误可能回显完整或部分密钥，不保存其 message。
+        if name == "message" and exc.status_code in (401, 403):
+            continue
+        value = str(value)
+        for secret in (api_key, prompt):
+            if isinstance(secret, str) and secret:
+                value = value.replace(secret, "[已隐藏]")
+        value = re.sub(r"(?i)\bBearer\s+[^\s,;]+", "Bearer [已隐藏]", value)
+        value = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{8,}", "[已隐藏]", value)
+        value = re.sub(r"(?i)(api[_ -]?key|token|authorization)\s*[:=]\s*['\"]?[^\s,'\";]+",
+                       r"\1=[已隐藏]", value)
+        value = " ".join(value.split())[:500]
+        if value:
+            fields.append(f"{name}={value}")
+    return status + (": " + "; ".join(fields) if fields else "")
+
+
 def validate_offline_options(options):
     """拒绝声明工具或搜索选项，含 SDK extra_body；不静默改写不合规请求。"""
     for body in (options, options.get("extra_body") or {}):

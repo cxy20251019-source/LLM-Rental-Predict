@@ -83,7 +83,7 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
                     "model": model["model"],
                     "messages": [{"role": "user", "content": self.prompts[self.ids[0]]}],
                     "stream": True, "stream_options": {"include_usage": True},
-                    **({"tool_choice": "none"} if key in ("openai", "deepseek") else {}),
+                    **({"tool_choice": "none"} if key == "deepseek" else {}),
                     **({"enable_search": False} if key == "qwen" else {}),
                 })
                 self.assertNotIn("123456789", body["messages"][0]["content"])
