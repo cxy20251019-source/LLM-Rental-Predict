@@ -28,8 +28,8 @@ MODELS = (
         "request_options": {"tool_choice": "none"},
     },
     {
-        "name": "GLM-5.3",
-        "model": "glm-5.3",
+        "name": "GLM-5.3-Flash",
+        "model": "glm-5.3-flash",
         "api_key_env": "GLM_API_KEY",
         "base_url_env": "GLM_BASE_URL",
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
@@ -44,8 +44,8 @@ MODELS = (
         "request_options": {"tool_choice": "none"},
     },
     {
-        "name": "Qwen3.8-Max",
-        "model": "qwen3.8-max",
+        "name": "Qwen3.8-Flash",
+        "model": "qwen3.8-flash",
         "api_key_env": "QWEN_API_KEY",
         "base_url_env": "QWEN_BASE_URL",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
