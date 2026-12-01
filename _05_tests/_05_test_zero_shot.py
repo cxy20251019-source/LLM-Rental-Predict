@@ -115,6 +115,7 @@ class TestZeroShot(unittest.IsolatedAsyncioTestCase):
                 writer.workbook.close()
 
             released = asyncio.Event()
+            expanded = asyncio.Event()
             active = Counter()
             peak = Counter()
             calls = Counter()
@@ -135,8 +136,11 @@ class TestZeroShot(unittest.IsolatedAsyncioTestCase):
                 total_peak = max(total_peak, sum(active.values()))
                 try:
                     if name == second:
+                        # 旧请求仍在途时，模型退出应立即唤醒调度器并扩容。
+                        if active[second] == 4:
+                            expanded.set()
                         await released.wait()
-                    # 让同一批任务有机会同时进入请求。
+                        await expanded.wait()
                     await asyncio.sleep(0)
                     return SimpleNamespace(
                         choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="3500"))],
@@ -158,6 +162,78 @@ class TestZeroShot(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(peak[first], 2)
             self.assertEqual(peak[second], 4)
             self.assertLessEqual(total_peak, 4)
+
+    async def test_rolling_refills_before_slow_request_finishes(self):
+        with TemporaryDirectory() as directory:
+            ids = [f"rolling-{i}" for i in range(6)]
+            data = pd.DataFrame({"房源编号": ids, "租金": [2500] * len(ids)})
+            prompts = {key: key for key in ids}
+            release_slow = asyncio.Event()
+            calls = []
+            active = 0
+            peak = 0
+
+            async def predict(client, model, prompt, **kwargs):
+                nonlocal active, peak
+                calls.append(prompt)
+                active += 1
+                peak = max(peak, active)
+                try:
+                    if prompt == ids[0]:
+                        await release_slow.wait()
+                    if prompt == ids[2]:
+                        # 第三个请求必须在第一个请求完成前开始，否则旧分批机制会死锁。
+                        release_slow.set()
+                    await asyncio.sleep(0)
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="3500"))],
+                        usage=None, model=model["model"], id=None,
+                    )
+                finally:
+                    active -= 1
+
+            with (
+                patch.object(zero_shot, "create_client", return_value=MagicMock()),
+                patch.object(zero_shot, "predict_rent_with_retry", side_effect=predict),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertTrue(await asyncio.wait_for(zero_shot.run_prepared_zero_shot(
+                    {"北京": (data, prompts)}, MODELS[:1], results_dir=Path(directory), concurrency=2,
+                ), timeout=10))
+            self.assertCountEqual(calls, ids)
+            self.assertEqual(peak, 2)
+
+    async def test_rolling_pause_drains_in_flight_without_refill(self):
+        with TemporaryDirectory() as directory:
+            ids = [f"pause-{i}" for i in range(5)]
+            data = pd.DataFrame({"房源编号": ids, "租金": [2500] * len(ids)})
+            prompts = {key: key for key in ids}
+            calls = []
+
+            async def predict(client, model, prompt, **kwargs):
+                calls.append(prompt)
+                await asyncio.sleep(0)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="3500"))],
+                    usage=SimpleNamespace(completion_tokens=100 if prompt == ids[0] else 1),
+                    model=model["model"], id=None,
+                )
+
+            with (
+                patch.object(zero_shot, "create_client", return_value=MagicMock()),
+                patch.object(zero_shot, "predict_rent_with_retry", side_effect=predict),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertFalse(await asyncio.wait_for(zero_shot.run_prepared_zero_shot(
+                    {"北京": (data, prompts)}, MODELS[:1], results_dir=Path(directory),
+                    concurrency=2, pause_output_tokens=50,
+                ), timeout=10))
+            self.assertCountEqual(calls, ids[:2])
+            book = load_workbook(Path(directory) / "predictions/Beijing/0_shot.xlsx", read_only=True)
+            try:
+                self.assertEqual(book["attempts"].max_row, 3)
+            finally:
+                book.close()
 
     async def test_budget_distributes_remainder_and_preserves_total(self):
         names = [model["name"] for model in MODELS]

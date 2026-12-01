@@ -75,9 +75,9 @@ def main(argv: list[str] | None = None, *, zero_shot_only: bool = False) -> int:
     zero_shot.add_argument("--dry-run", action="store_true", help="本地预检所选城市、模型和提示词")
     zero_shot.add_argument("--limit", type=int, choices=range(1, 6), metavar="1-5", help="每个城市、模型最多处理 N 条待预测房源")
     zero_shot.add_argument("--concurrency", type=int, choices=range(1, CONCURRENCY + 1), default=CONCURRENCY,
-                           help="每模型初始并发额度（默认 5）；总额度固定，完成的模型将额度分给其余模型")
+                           help="每模型初始滚动并发额度（默认 5）；总额度固定，完成的模型将额度分给其余模型")
     zero_shot.add_argument("--max-retries", type=int, choices=range(MAX_RETRIES + 1), default=MAX_RETRIES)
-    zero_shot.add_argument("--pause-output-tokens", type=int, help="输出超阈值后保存本批并暂停该模型")
+    zero_shot.add_argument("--pause-output-tokens", type=int, help="输出超阈值后停止派发，保存已在途请求并暂停该模型")
     zero_shot.add_argument("--timeout-seconds", type=int, help="单次请求超时秒数")
     selection = zero_shot.add_mutually_exclusive_group()
     selection.add_argument("--models", nargs="+", choices=model_names_by_alias, help="填写要调用的模型简称，多项用空格分隔")

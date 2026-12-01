@@ -94,6 +94,7 @@ class ConcurrencyBudget:
             raise ValueError("并发预算要求模型唯一且初始额度为正")
         self.total = len(self.active) * initial_per_model
         self.slots = asyncio.Semaphore(self.total)
+        self.changed = asyncio.Event()
 
     def share(self, name):
         quotient, remainder = divmod(self.total, len(self.active))
@@ -101,6 +102,10 @@ class ConcurrencyBudget:
 
     def finish(self, name):
         self.active.remove(name)
+        # 广播额度变化；每个剩余调度器都可立即补充任务。
+        previous = self.changed
+        self.changed = asyncio.Event()
+        previous.set()
         if self.active:
             allocation = "、".join(f"{model}={self.share(model)}" for model in self.active)
             print(f"{name} 退出本轮，重新分配并发额度：{allocation}", flush=True)
@@ -135,7 +140,7 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
             status, stop = type(exc).__name__, True
         except ValueError as exc:
             status, stop = (f"输出无效：{exc}" if response is not None else "请求无效"), response is None
-        # 响应一到达就持久化；不等待 as_completed 消费，也不在请求期间写 Excel。
+        # 响应一到达就持久化；不等待调度器消费，也不在请求期间写 Excel。
         writer.write_attempt(house_id, model, config_id, status=status, rent=rent, response=response)
         return house_id, response, rent, status, stop
 
@@ -154,17 +159,33 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
             label = f"{city} / {name}"
             print(f"{label} 开始预测，已保存 {saved}/{total} 条", flush=True)
             offset = 0
-            while offset < len(ids):
-                # 每批开始前重算份额，模型完成后剩余模型无需重启。
-                batch_size = budget.share(name)
-                batch_ids = ids[offset:offset + batch_size]
-                offset += len(batch_ids)
-                paused = False
-                batch = [asyncio.create_task(request(house_id, prompts, writer))
-                         for house_id in batch_ids]
-                try:
-                    for finished in asyncio.as_completed(batch):
-                        house_id, response, rent, status, stop = await finished
+            paused = False
+            in_flight = set()
+            budget_waiter = None
+            try:
+                while in_flight or (not paused and offset < len(ids)):
+                    # 已完成任务先处理，再补满额度。停止条件触发后只回收已发出的请求。
+                    while not paused and offset < len(ids) and len(in_flight) < budget.share(name):
+                        in_flight.add(asyncio.create_task(request(ids[offset], prompts, writer)))
+                        offset += 1
+
+                    if not in_flight:
+                        break
+                    waiting = set(in_flight)
+                    if not paused and offset < len(ids):
+                        # 即使所有请求仍在等待，其他模型退出也能唤醒本调度器扩容。
+                        budget_waiter = asyncio.create_task(budget.changed.wait())
+                        waiting.add(budget_waiter)
+                    await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                    if budget_waiter is not None:
+                        budget_waiter.cancel()
+                        await asyncio.gather(budget_waiter, return_exceptions=True)
+                        budget_waiter = None
+
+                    finished = {task for task in in_flight if task.done()}
+                    for task in finished:
+                        house_id, response, rent, status, stop = task.result()
+                        in_flight.remove(task)
                         if rent is None:
                             complete = False
                             _record_failure(log_path, name, "预测", status, city=city, house_id=house_id)
@@ -175,15 +196,18 @@ async def _run_model(model, city_runs, log_path, *, budget, limit,
                         exceed = (pause_output_tokens is not None and output_tokens is not None
                                   and output_tokens > pause_output_tokens)
                         if exceed:
-                            print(f"{label} 输出 {output_tokens} Token 超阈值，保存本批后暂停该模型", flush=True)
+                            print(f"{label} 输出 {output_tokens} Token 超阈值，停止派发并等待在途请求后暂停该模型", flush=True)
                         paused = paused or stop or exceed
-                finally:
-                    for task in batch:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*batch, return_exceptions=True)
                 if paused:
                     return False
+            finally:
+                remaining = list(in_flight)
+                if budget_waiter is not None:
+                    remaining.append(budget_waiter)
+                for task in remaining:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*remaining, return_exceptions=True)
     return complete
 
 
@@ -199,7 +223,7 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
     if any(value is not None and value <= 0 for value in (limit, pause_output_tokens, timeout_seconds)):
         raise ValueError("limit、Token 阈值和超时必须为正数")
     budget = ConcurrencyBudget((model["name"] for model in models), concurrency)
-    print(f"每模型初始并发 {concurrency}，本轮总并发上限 {budget.total}（动态重分配）", flush=True)
+    print(f"每模型初始并发 {concurrency}，本轮总并发上限 {budget.total}（滚动并发、动态重分配）", flush=True)
     log_path = None if test_layout else Path(results_dir) / "logs" / "zero_shot_failures.jsonl"
     city_runs = {}
     tasks = []
