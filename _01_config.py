@@ -59,12 +59,9 @@ MODELS = (
     },
 )
 
-SHANGHAI_MODELS = {
-    "gpt": MODELS[0],
-    "glm": MODELS[1],
-    "deepseek": MODELS[2],
-    "qwen": MODELS[3],
-    "hunyuan": MODELS[4],
+MODEL_ALIASES = {
+    model["api_key_env"].removesuffix("_API_KEY").lower(): model
+    for model in MODELS
 }
 LLM_TIMEOUT = 60.0  # 单次 API 请求超时（秒）
 RANDOM_SEED = 42

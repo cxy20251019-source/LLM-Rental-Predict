@@ -1,4 +1,4 @@
-"""从已保存的上海 Zero-shot 结果计算单模型和共同样本指标。"""
+"""从已保存的三城 Zero-shot 结果计算单模型和共同样本指标。"""
 import argparse
 import hashlib
 import json
@@ -7,13 +7,13 @@ from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
-from _01_config import DATA_PATH, RESULTS_DIR, SHANGHAI_MODELS
+from _01_config import CITIES, CITY_DIRS, DATA_PATH, RESULTS_DIR, MODEL_ALIASES
 from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN, load_data
 from _02_src._04_llm_client import parse_rent
 from _02_src._05_result_writer import ATTEMPTS_SHEET, TRUE_RENT_COLUMN, result_path
 
 
-MODEL = SHANGHAI_MODELS["deepseek"]
+MODEL = MODEL_ALIASES["deepseek"]
 PREDICTION = "DeepSeek 预测租金"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
 CHINA_TIME = timezone(timedelta(hours=8))
@@ -33,23 +33,23 @@ def usage_rows(sheet, model=MODEL):
     return [dict(zip(headers, row)) for row in rows if row[1] == model["name"]]
 
 
-def read_results():
+def read_results(city="上海", *, data_path=DATA_PATH, results_dir=RESULTS_DIR):
     from openpyxl import load_workbook
 
-    path = result_path("上海")
+    path = result_path(city, results_dir=results_dir)
     with path.open("rb") as source_file:
         book = load_workbook(source_file, read_only=True, data_only=True)
         try:
             headers, *rows = book["predictions"].values
             predictions = pd.DataFrame(rows, columns=headers)
             attempts = {key: usage_rows(book[ATTEMPTS_SHEET], model) if ATTEMPTS_SHEET in book.sheetnames else []
-                        for key, model in SHANGHAI_MODELS.items()}
+                        for key, model in MODEL_ALIASES.items()}
         finally:
             book.close()
-    source = load_data("上海", "test")[[ID_COLUMN, TARGET_COLUMN]].rename(
+    source = load_data(city, "test", path=data_path)[[ID_COLUMN, TARGET_COLUMN]].rename(
         columns={TARGET_COLUMN: TRUE_RENT_COLUMN},
     )
-    predictions = predictions[[ID_COLUMN, TRUE_RENT_COLUMN, *(m["name"] for m in SHANGHAI_MODELS.values())]]
+    predictions = predictions[[ID_COLUMN, TRUE_RENT_COLUMN, *(m["name"] for m in MODEL_ALIASES.values())]]
     if set(source[ID_COLUMN]) != set(predictions[ID_COLUMN]):
         raise ValueError("测试集与结果表的房源编号集合不一致")
     detail = source.merge(predictions, on=ID_COLUMN, validate="one_to_one", how="left",
@@ -58,6 +58,10 @@ def read_results():
         raise ValueError("测试集与结果表的 400 个房源编号不一致")
     if not detail[TRUE_RENT_COLUMN].eq(detail.pop(f"{TRUE_RENT_COLUMN}_saved")).all():
         raise ValueError("结果表中真实租金与原始测试集不一致")
+    for model in MODEL_ALIASES.values():
+        values = detail[model["name"]].dropna()
+        if any(not math.isfinite(float(v)) or float(v) <= 0 for v in values):
+            raise ValueError(f"{model['name']} 存在无效预测值")
     return path, detail.drop(columns="_merge"), attempts
 
 
@@ -81,12 +85,12 @@ def checked_metrics(y, predicted):
     return {"RMSE": rmse, "MAE": mae, "R²": r_squared}
 
 
-def evaluate(model_key="deepseek"):
+def evaluate(model_key="deepseek", city="上海", *, data_path=DATA_PATH, results_dir=RESULTS_DIR):
     from sklearn import __version__ as sklearn_version
     from openpyxl import load_workbook
 
-    model = SHANGHAI_MODELS[model_key]
-    path, matched, logs = read_results()
+    model = MODEL_ALIASES[model_key]
+    path, matched, logs = read_results(city, data_path=data_path, results_dir=results_dir)
     prediction = PREDICTION if model_key == "deepseek" else f"{model['name']} 预测租金"
     detail = matched[[ID_COLUMN, TRUE_RENT_COLUMN, model["name"]]].rename(columns={model["name"]: prediction})
     attempts = logs[model_key]
@@ -102,9 +106,15 @@ def evaluate(model_key="deepseek"):
         raise ValueError("请求日志存在重复响应 ID")
     status = []
     valid = detail[prediction].notna()
-    if set(successful) != set(detail.loc[valid, ID_COLUMN]):
-        raise ValueError("请求日志与主表的成功预测编号不一致")
+    if not set(successful).issubset(detail.loc[valid, ID_COLUMN]):
+        raise ValueError("请求日志中的成功预测在主表缺失")
+    legacy = set(detail.loc[valid, ID_COLUMN]) - set(successful)
+    if legacy:
+        print(f"注意：{len(legacy)} 条历史预测无成功日志，评价包含这些值，但无法核验原始回复或配置。")
     for house_id, rent in zip(detail[ID_COLUMN], detail[prediction]):
+        if house_id in legacy:
+            status.append("历史预测未核验")
+            continue
         if house_id not in last:
             status.append("未处理")
             continue
@@ -135,16 +145,18 @@ def evaluate(model_key="deepseek"):
                 for a in measured) if model_key == "deepseek" else None)
     returned = set(a["返回模型 ID"] for a in attempts if a["返回模型 ID"])
     summary = {
-        "城市": "Shanghai",
+        "城市": CITY_DIRS[city],
         "模型": "DeepSeek" if model_key == "deepseek" else model["name"],
         "实际 Model ID": ", ".join(sorted(returned)) or "未收到模型回复",
         "Prompt": "Zero-shot",
         "测试样本总数": len(detail),
-        "已处理数量": len(last),
+        "已处理数量": len(set(last) | legacy),
         "请求记录数": len(attempts),
         "有效预测数量": int(valid.sum()),
-        "失败数量": len(last) - int(valid.sum()),
-        "未处理数量": len(detail) - len(last),
+        "预测成功率": float(valid.mean()),
+        "历史预测未核验数量": len(legacy),
+        "失败数量": len(set(last) - set(detail.loc[valid, ID_COLUMN])),
+        "未处理数量": len(detail) - len(set(last) | legacy),
         "API/请求失败数量": sum(s.startswith("API/请求失败") for s in status),
         "NA 或空回复数量": status.count("NA 或空回复"),
         "非数字或无效租金数量": status.count("非数字或无效租金"),
@@ -160,9 +172,9 @@ def evaluate(model_key="deepseek"):
         "scikit-learn 版本": sklearn_version,
         "定价来源": PRICING_URL if model_key == "deepseek" else None,
         "预测文件 SHA-256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        "规范数据 SHA-256": hashlib.sha256(DATA_PATH.read_bytes()).hexdigest(),
+        "规范数据 SHA-256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
     }
-    out = RESULTS_DIR / "metrics" / "Shanghai" / f"{model_key}_zero_shot_metrics.xlsx"
+    out = results_dir / "metrics" / CITY_DIRS[city] / f"{model_key}_zero_shot_metrics.xlsx"
     out.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         detail.to_excel(writer, sheet_name="逐条预测结果", index=False, freeze_panes=(1, 1))
@@ -183,9 +195,9 @@ def evaluate(model_key="deepseek"):
     print(out)
 
 
-def compare_common(model_keys):
-    _, detail, _ = read_results()
-    columns = [SHANGHAI_MODELS[key]["name"] for key in model_keys]
+def compare_common(model_keys, city="上海", *, data_path=DATA_PATH, results_dir=RESULTS_DIR):
+    _, detail, _ = read_results(city, data_path=data_path, results_dir=results_dir)
+    columns = [MODEL_ALIASES[key]["name"] for key in model_keys]
     if len(set(columns)) < 2 or len(set(columns)) != len(columns):
         raise ValueError("共同样本评价至少需要两个不同模型")
     common = detail[[ID_COLUMN, TRUE_RENT_COLUMN, *columns]].dropna(subset=columns)
@@ -195,7 +207,7 @@ def compare_common(model_keys):
         {"模型": model, "共同有效样本数": len(common), **checked_metrics(common[TRUE_RENT_COLUMN], common[model])}
         for model in columns
     ]
-    file = RESULTS_DIR / "metrics" / "Shanghai" / ("common_" + "_".join(model_keys) + "_zero_shot_metrics.xlsx")
+    file = results_dir / "metrics" / CITY_DIRS[city] / ("common_" + "_".join(model_keys) + "_zero_shot_metrics.xlsx")
     file.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(file, engine="openpyxl") as writer:
         pd.DataFrame(summary).to_excel(writer, sheet_name="共同样本评价", index=False)
@@ -206,10 +218,12 @@ def compare_common(model_keys):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--model", choices=SHANGHAI_MODELS, default="deepseek")
-    mode.add_argument("--common", choices=SHANGHAI_MODELS, nargs="+")
+    mode.add_argument("--model", choices=MODEL_ALIASES, default="deepseek")
+    mode.add_argument("--common", choices=MODEL_ALIASES, nargs="+")
+    parser.add_argument("--city", choices=CITIES, nargs="+", default=list(CITIES))
     args = parser.parse_args()
-    if args.common:
-        compare_common(args.common)
-    else:
-        evaluate(args.model)
+    for city in args.city:
+        if args.common:
+            compare_common(args.common, city)
+        else:
+            evaluate(args.model, city)

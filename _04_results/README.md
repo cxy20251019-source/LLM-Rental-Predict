@@ -4,10 +4,11 @@
 
 ## 保存与续跑
 
-`ResultWriter(city, data, shots=0, strategy=None, split="test")` 创建或读取结果表。验证集与测试集独立；同一条件下只创建一张 Excel，列为 `房源编号`、`真实租金` 和配置中的全部模型名称。
+`ResultWriter(city, data, shots=0, strategy=None, split="test")` 创建或读取结果表。验证集与测试集独立；同一条件下只创建一张 Excel，列为 `房源编号`、`真实租金`、全部模型名称及正式 Zero-shot 的 `提示词`。`attempts` 保存最终响应原文、Token 用量和配置指纹。
 
 - `pending_ids(model_name)` 返回当前未写入预测的房源编号。
-- `write_prediction(house_id, model_name, rent)` 按编号保存一条有效预测，默认立即保存。
+- `write_attempt()` 将有效预测和请求记录一起原子保存；`write_prediction()` 是底层接口。
 - 批量运行可使用 `save=False` 暂存，再定期调用 `save()`；未保存的内存结果无法在重启后恢复。
 - 一个文件只允许一个写入者；打开 Excel 时可能因文件锁无法保存。失败预测保持空白，已有不同预测值不允许覆盖。
 - 已有文件会核对列名、房源集合与真实租金；修改模型列表、Prompt、参数或语言时不要混用旧结果。本阶段只使用中文，未来语言对照需要单独的结果目录。
+- 评价按城市输出至 `metrics/<城市>/`。旧预测缺少日志时仍保留原值，评价注明未核验数量。失败日志为 `logs/zero_shot_failures.jsonl`。同一文件由跨进程锁保护，锁文件不提交。

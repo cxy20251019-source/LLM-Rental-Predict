@@ -101,8 +101,8 @@ class ResultWriter:
             self.workbook = load_workbook(self.path)
             self.sheet = self.workbook.active
             old_headers = tuple(cell.value for cell in self.sheet[1])
-            if CITY_DIRS.get(city, city) == "Shanghai" and shots == 0:
-                old_headers = self._update_shanghai_model_headers(old_headers, base_headers)
+            if shots == 0:
+                old_headers = self._update_legacy_model_headers(old_headers, base_headers)
             migrate_prompts = prompts is not None and old_headers == base_headers
             if old_headers != self.headers and not migrate_prompts:
                 raise ValueError("已有结果表的列名与当前模型配置不一致")
@@ -159,7 +159,7 @@ class ResultWriter:
             self._dirty = True
         self.save()
 
-    def _update_shanghai_model_headers(self, old_headers, base_headers):
+    def _update_legacy_model_headers(self, old_headers, base_headers):
         """更新旧模型空列；旧模型有预测时停止，防止改名后混入实验。"""
         current = tuple(model["name"] for model in MODELS)
         if self.model_names != current:
@@ -174,7 +174,7 @@ class ResultWriter:
                    if name in retired.values() or name in extra]
         for row in self.sheet.iter_rows(min_row=2):
             if any(row[i - 1].value is not None for i in changed):
-                raise ValueError("上海旧结果表含已退役模型的预测，请先归档该表，以免混用模型版本")
+                raise ValueError("旧结果表含已退役模型的预测，请先归档该表，以免混用模型版本")
         if old_headers == legacy + extra + suffix:
             self.sheet.delete_cols(len(base_headers) + 1)
             if suffix:
@@ -216,12 +216,17 @@ class ResultWriter:
 
     def check_run_config(self, model_name, config_id):
         """同一模型的成功预测须使用相同的 API 端点与参数。"""
-        if ATTEMPTS_SHEET not in self.workbook.sheetnames:
-            return
-        sheet = self.workbook[ATTEMPTS_SHEET]
-        for _, name, _, saved_config, rent in sheet.iter_rows(min_row=2, max_col=5, values_only=True):
-            if name == model_name and rent is not None and saved_config != config_id:
-                raise ValueError(f"{model_name} 的 API 端点或参数已变化，请核对原配置后再续跑")
+        recorded = set()
+        if ATTEMPTS_SHEET in self.workbook.sheetnames:
+            sheet = self.workbook[ATTEMPTS_SHEET]
+            for house_id, name, _, saved_config, rent in sheet.iter_rows(min_row=2, max_col=5, values_only=True):
+                if name == model_name and rent is not None:
+                    if saved_config != config_id:
+                        raise ValueError(f"{model_name} 的 API 端点或参数已变化，请核对原配置后再续跑")
+                    recorded.add(house_id)
+        legacy = set(self._rows) - set(self.pending_ids(model_name)) - recorded
+        if legacy:
+            print(f"{model_name} 有 {len(legacy)} 条历史预测缺少配置记录，保留原值但无法核验来源。", flush=True)
 
     def write_attempt(self, house_id, model, config_id, *, status, rent=None, response=None):
         """将原始输出、用量和有效预测一起保存，失败时保留空白预测。"""

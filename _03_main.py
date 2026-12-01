@@ -3,8 +3,9 @@
 import argparse
 import asyncio
 import shlex
+import sys
 
-from _01_config import CITIES, DATA_PATH, MODELS
+from _01_config import CITIES, CONCURRENCY, DATA_PATH, MAX_RETRIES, MODEL_ALIASES
 from _02_src._01_data_loader import fix_data
 from _03_experiments._01_run_zero_shot import run_zero_shot
 
@@ -31,8 +32,11 @@ def _parse_run_arguments(parser, zero_shot, argv, *, interactive):
 
         try:
             args = parser.parse_args(argv)
-            if args.command == "zero-shot" and not (args.dry_run or args.models or args.all_models):
-                zero_shot.error("正式预测请用 --models 选择模型，或用 --all-models 全选")
+            if args.command == "zero-shot":
+                if not (args.dry_run or args.models or args.all_models):
+                    zero_shot.error("正式预测请用 --models 选择模型，或用 --all-models 全选")
+                if any(v is not None and v <= 0 for v in (args.pause_output_tokens, args.timeout_seconds)):
+                    zero_shot.error("Token 阈值和超时必须为正数")
         except SystemExit:
             if not interactive:
                 raise
@@ -49,10 +53,7 @@ def main(argv: list[str] | None = None, *, zero_shot_only: bool = False) -> int:
         commands = parser.add_subparsers(dest="command")
         commands.add_parser("prepare-data", help="生成楼层规范后的 Excel")
         zero_shot = commands.add_parser("zero-shot", help="对所选城市的测试集运行 zero-shot 预测")
-    model_names_by_alias = {
-        model["api_key_env"].removesuffix("_API_KEY").lower(): model["name"]
-        for model in MODELS
-    }
+    model_names_by_alias = {alias: model["name"] for alias, model in MODEL_ALIASES.items()}
     prefix = "" if zero_shot_only else "zero-shot "
     model_list = "\n".join(f"  {alias:<9} {name}" for alias, name in model_names_by_alias.items())
     examples = (
@@ -72,6 +73,11 @@ def main(argv: list[str] | None = None, *, zero_shot_only: bool = False) -> int:
     )
     zero_shot.add_argument("--city", dest="cities", nargs="+", choices=CITIES, help="选择城市，多项用空格分隔，默认三城")
     zero_shot.add_argument("--dry-run", action="store_true", help="本地预检所选城市、模型和提示词")
+    zero_shot.add_argument("--limit", type=int, choices=range(1, 6), metavar="1-5", help="每个城市、模型最多处理 N 条待预测房源")
+    zero_shot.add_argument("--concurrency", type=int, choices=range(1, CONCURRENCY + 1), default=CONCURRENCY)
+    zero_shot.add_argument("--max-retries", type=int, choices=range(MAX_RETRIES + 1), default=MAX_RETRIES)
+    zero_shot.add_argument("--pause-output-tokens", type=int, help="输出超阈值后保存本批并暂停该模型")
+    zero_shot.add_argument("--timeout-seconds", type=int, help="单次请求超时秒数")
     selection = zero_shot.add_mutually_exclusive_group()
     selection.add_argument("--models", nargs="+", choices=model_names_by_alias, help="填写要调用的模型简称，多项用空格分隔")
     selection.add_argument("--all-models", action="store_true", help="调用全部配置的模型")
@@ -89,8 +95,16 @@ def main(argv: list[str] | None = None, *, zero_shot_only: bool = False) -> int:
         return 0
 
     model_names = [model_names_by_alias[alias] for alias in args.models] if args.models else None
-    completed = asyncio.run(run_zero_shot(model_names=model_names, cities=args.cities, dry_run=args.dry_run))
-    return 0 if completed else 1
+    try:
+        completed = asyncio.run(run_zero_shot(
+            model_names=model_names, cities=args.cities, dry_run=args.dry_run,
+            limit=args.limit, concurrency=args.concurrency, max_retries=args.max_retries,
+            pause_output_tokens=args.pause_output_tokens, timeout_seconds=args.timeout_seconds,
+        ))
+        return 0 if completed else 1
+    except (KeyError, OSError, ValueError) as exc:
+        print(f"实验停止：{exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

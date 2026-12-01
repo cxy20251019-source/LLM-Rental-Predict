@@ -6,16 +6,25 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-import httpx2 as httpx
+try:
+    import httpx2 as httpx
+except ModuleNotFoundError:
+    import httpx
 import pandas as pd
 from openai import AsyncOpenAI
 from openpyxl import load_workbook
 
-from _01_config import FEATURE_COLUMNS, ROOT, SHANGHAI_MODELS
+from _01_config import FEATURE_COLUMNS, ROOT, MODEL_ALIASES
 from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN, split_data
 from _02_src._03_prompt_builder import build_prompt
 from _02_src._05_result_writer import ATTEMPT_HEADERS, result_path
-from _03_experiments._01_run_zero_shot import result_lock, run_shanghai
+from _03_experiments._01_run_zero_shot import result_lock, run_prepared_zero_shot
+
+
+async def run_shanghai(model, data, prompts, **kwargs):
+    # 旧上海测试改为覆盖通用执行器，而非保留第二套生产代码。
+    kwargs.setdefault("concurrency", 1)
+    return await run_prepared_zero_shot({"上海": (data, prompts)}, [MODEL_ALIASES[model]], **kwargs)
 
 
 class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
@@ -35,7 +44,7 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.content = " 3500\n"
         self.http_status = 200
-        key_vars = {model["api_key_env"]: "mock-key" for model in SHANGHAI_MODELS.values()}
+        key_vars = {model["api_key_env"]: "mock-key" for model in MODEL_ALIASES.values()}
         self.enterContext(patch.dict(os.environ, key_vars, clear=True))
         self.enterContext(patch("_02_src._04_llm_client.load_dotenv"))
         self.enterContext(patch("_02_src._04_llm_client.AsyncOpenAI", side_effect=self.mock_client))
@@ -52,7 +61,7 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
         if self.http_status != 200:
             return httpx.Response(self.http_status, json={"error": {"message": "test"}})
         return httpx.Response(200, json={
-            "id": "mock-response", "created": 1, "object": "chat.completion", "model": body["model"],
+            "id": f"mock-response-{len(self.requests)}", "created": 1, "object": "chat.completion", "model": body["model"],
             "choices": [{"index": 0, "finish_reason": "stop",
                          "message": {"role": "assistant", "content": self.content}}],
             "usage": {"prompt_tokens": 120, "completion_tokens": 5, "total_tokens": 125},
@@ -62,7 +71,7 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
         return await run_shanghai(model, self.data, self.prompts, limit=limit, results_dir=self.root)
 
     async def test_five_models_use_independent_requests_and_share_one_result_workbook(self):
-        for key, model in SHANGHAI_MODELS.items():
+        for key, model in MODEL_ALIASES.items():
             with self.subTest(model=key):
                 self.assertTrue(await self.run_model(key))
                 request, body = self.requests[-1]
@@ -129,10 +138,10 @@ class TestShanghaiZeroShot(unittest.IsolatedAsyncioTestCase):
     async def test_auth_failure_stops_and_shared_workbook_is_locked(self):
         with result_lock(self.path):
             with self.assertRaisesRegex(ValueError, "另一个实验"):
-                await self.run_model("gpt")
+                await self.run_model("openai")
         self.assertEqual(self.requests, [])
         self.http_status = 401
-        self.assertFalse(await self.run_model("gpt", limit=3))
+        self.assertFalse(await self.run_model("openai", limit=3))
         self.assertEqual(len(self.requests), 1)
         workbook = load_workbook(self.path)
         self.addCleanup(workbook.close)

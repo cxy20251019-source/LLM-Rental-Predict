@@ -1,30 +1,52 @@
 # LLM Rental Predict
 
-三城房屋月租金预测：比较不同 LLM 在 zero-shot、random few-shot 和 similarity few-shot 条件下的表现。
+北京、上海、西安房屋月租金预测，比较 zero-shot、random few-shot、similarity few-shot。当前已实现三城通用 Zero-shot、联调和离线评价，Few-shot 样本选择及绘图仍待实现。
 
-## 项目约定
+## 实验规范
 
-- 直接使用已划分的 Excel 数据，不进行清洗或重新划分；训练集仅用于参考样本选择，验证集用于参数确定，测试集用于最终评价。
-- 每个城市、样本选择策略和 shot 数对应一个预测 Excel；0-shot 不区分选择策略。
-- 每行对应同一个房源，列为样本 ID、真实租金及各模型预测租金（元/月）。不同模型使用相同的参考样本及顺序。
-- 评价和绘图独立于 API 调用；失败记录单独保存，缺失预测不填 0。
-- 不提交 API 密钥或未经授权的研究数据；本地将数据放入 `_01_data/`。
+- 原始九张表已按每城 1200/400/400 划分；仅执行已有楼层规范化，不重新划分。Zero-shot 只预测测试集，训练和验证集只用于划分检查，不进入 Prompt。Few-shot 参考样本仅来自同城训练集；需要调参时使用验证集。
+- 中文 Prompt、模型配置和全部数据来源保持一致，禁止将待预测房源真实租金、费用、ID 或链接作为模型输入。模型列表及请求参数统一由 `_01_config.py` 管理。
+- 不重复实现核心模块；正式与虚构联调共用 `run_prepared_zero_shot`。虚构租金只是测试标签，不得用于正式评价。
+- API 请求会产生费用。密钥只存本地 `.env` 或环境变量，不能提交 GitHub。
 
-## 当前状态
+## 运行
 
-已实现楼层规范、数据读取和正式 zero-shot 批量预测。
+先安装依赖，复制 `.env.example` 为本地 `.env` 并配置所需密钥。使用 Python 3.11+。
 
-## 正式 zero-shot
+```bash
+python -m pip install -r requirements.txt
+python _03_main.py prepare-data
+python _03_main.py zero-shot --all-models --dry-run
+python -m unittest discover -s _05_tests -p "_*_test_*.py"
+```
 
-用 `python _03_main.py zero-shot --models qwen hunyuan --city 北京` 运行选中的模型。模型简称为 `openai`、`glm`、`deepseek`、`qwen` 和 `hunyuan`。用 `--all-models` 显式全选。城市默认北京、上海和西安，可用 `--city 上海 西安` 多选。加上 `--dry-run` 可在本地预检本轮范围和提示词。
+预检检查九表划分、跨集 ID 和测试 Prompt，不调用 API。离线单元测试也不调用真实 API。
 
-在 PyCharm 直接运行 `_03_experiments/_01_run_zero_shot.py`，无参数启动时会先显示说明，再在 Run 栏等待输入。看到 `运行参数 >` 后，可输入 `--models qwen --city 北京 --dry-run` 并按回车。直接按回车可退出。
+正式预测示例（有费用）：
 
-入口固定读取所选城市的 `*_测试` 工作表。每条提示词只包含当前房源的特征，真实租金保留在结果表用于评价。结果分别保存在 `_04_results/predictions/<城市>/0_shot.xlsx`，续跑只补齐所选模型的空白预测。失败记录写入 `_04_results/logs/zero_shot_failures.jsonl`。
+```bash
+python _03_main.py zero-shot --models deepseek --city 上海 --limit 3 --concurrency 1
+python _03_main.py zero-shot --models qwen hunyuan --city 北京 西安
+python _03_main.py zero-shot --all-models
+```
 
-## 编号及运行顺序
+可选模型简称：`openai`、`glm`、`deepseek`、`qwen`、`hunyuan`。城市默认三城。`--limit 1-5` 限制每个城市、每个模型待预测条数，省略即处理全部空白。`--concurrency` 为全局并发上限（默认配置 5），`--max-retries` 控制额外重试，`--timeout-seconds` 控制单次超时，`--pause-output-tokens` 在收到超阈值的响应后保存本批并暂停该模型，不是硬性预算或生成限制。
 
-- `_01_config.py` 管理实验配置，`_03_main.py` 提供数据准备与正式实验命令。
-- `_01_data/`：原始及规范后的数据；`_02_src/`：按实验流程编号的核心模块；`_03_experiments/`：实验入口；`_04_results/`：输出；`_05_tests/`：测试；`_06_notebooks/`：探索。
-- 运行 `python _03_main.py prepare-data` 生成楼层规范后的数据，读取函数为 `_02_src._01_data_loader.load_data`。
-- 编号前的下划线用于保证 Python 模块名合法。原始 Excel 随仓库保留，生成的规范版数据默认忽略。
+PyCharm 直接运行 `_03_experiments/_01_run_zero_shot.py` 会显示交互参数说明，例如输入 `--models qwen --city 北京 --dry-run`，回车执行；空行退出。
+
+## 输出及评价
+
+`_04_results/predictions/<城市英文目录>/0_shot.xlsx`：主表保存房源 ID、真实租金、五模型预测及 Prompt；attempts 表记录最终响应文本、请求状态、返回模型 ID、配置指纹及 Token 用量。重试的中间失败不逐次计量，不能将日志中的 Token 费用当成账单。已完成的值不覆盖；旧表缺少日志时保留数值并标记未核验，不伪造历史记录。不同已记录配置禁止混用。失败留空并记录 JSONL，可续跑；跨进程独占同一结果文件，运行时关闭 Excel/WPS。
+
+```bash
+python -m _02_src._06_evaluation --city 上海 --model deepseek
+python -m _02_src._06_evaluation --city 北京 上海 西安 --common deepseek glm qwen hunyuan openai
+```
+
+评价离线运行，计算 RMSE、MAE、R²、成功率和共同有效样本指标，各城市独立输出到 `_04_results/metrics/<城市英文目录>/`。DeepSeek 费用仅是原有估算规则，须按实际账单核对；其他模型不估算费用。
+
+## 目录
+
+- `_01_config.py`：统一实验参数；`_03_main.py`：CLI 和数据准备入口。
+- `_01_data/`：原始和本地规范数据；`_02_src/`：核心函数；`_03_experiments/`：正式执行器。
+- `_04_results/`：正式输出；`_05_tests/`：离线测试和虚构数据联调；`_06_notebooks/`：探索。

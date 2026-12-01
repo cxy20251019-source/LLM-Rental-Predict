@@ -19,3 +19,4 @@ venv/
 /_04_results/**/*.log
 
 /_05_tests/test_result/**/*.xlsx
+/_05_tests/test_result/**/*.log
