@@ -1,14 +1,20 @@
 """随机 few-shot 实验：复用现有的批量推理、重试和结果保存流程。"""
 import hashlib
 import re
+import sys
+from pathlib import Path
 
-import pandas as pd
+if __name__ == "__main__":
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _03_main import main
+    raise SystemExit(main(sys.argv[1:], few_shot_only=True))
 
 from _01_config import (
-    CONCURRENCY, FEATURE_COLUMNS, MAX_RETRIES, PROMPT_LANGUAGE,
+    CITIES, CONCURRENCY, DATA_PATH, FEATURE_COLUMNS, MAX_RETRIES, MODELS, PROMPT_LANGUAGE,
     RANDOM_SEED, RESULTS_DIR, SHOTS,
 )
-from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN
+from _02_src._01_data_loader import ID_COLUMN, TARGET_COLUMN, load_city_data
 from _02_src._02_selection import select_random_examples
 from _02_src._03_prompt_builder import build_prompt, format_property
 from _03_experiments._01_run_zero_shot import run_prepared_zero_shot
@@ -73,5 +79,49 @@ async def run_few_shot(
         {city: (data, prompts)}, models, results_dir=results_dir,
         test_layout=test_layout, shots=shots, strategy="random",
         concurrency=concurrency, max_retries=max_retries,
+        pause_output_tokens=pause_output_tokens, timeout_seconds=timeout_seconds,
+    )
+
+
+async def run_few_shot_experiment(
+    *, shots, data_path=DATA_PATH, results_dir=RESULTS_DIR, dry_run=False,
+    model_names=None, cities=None, limit=None, concurrency=CONCURRENCY,
+    max_retries=MAX_RETRIES, pause_output_tokens=None, timeout_seconds=None,
+    expected_sizes=(1200, 400, 400),
+):
+    """正式实验：所选城市全部测试集，使用与 Zero-shot 相同的模型及执行参数。"""
+    names = set(model_names) if model_names is not None else {m["name"] for m in MODELS}
+    models = tuple(m for m in MODELS if m["name"] in names)
+    requested = set(cities) if cities is not None else set(CITIES)
+    selected = tuple(city for city in CITIES if city in requested)
+    if not models or len(models) != len(names) or not selected or len(selected) != len(requested):
+        raise ValueError("请选择已配置的城市及模型")
+
+    prepared = {}
+    for city in selected:
+        frames = load_city_data(city, data_path)
+        all_ids = set()
+        for name, frame, expected in zip(("训练", "验证", "测试"), frames, expected_sizes, strict=True):
+            ids = frame[ID_COLUMN]
+            normalized = ids.astype(str).str.strip()
+            group = set(normalized)
+            if (len(ids) != expected or ids.isna().any() or normalized.eq("").any()
+                    or len(group) != expected or all_ids & group):
+                raise ValueError(f"{city}_{name} 的样本数量或跨集房源编号不正确")
+            all_ids.update(group)
+        train, _, test = frames
+        prepared[city] = prepare_few_shot(city, train, test, shots=shots)
+
+    print(f"Random {shots}-shot {'本地预检' if dry_run else '正式预测'}："
+          f"{'、'.join(selected)} / {'、'.join(m['name'] for m in models)}", flush=True)
+    for city, (_, prompts) in prepared.items():
+        print(f"{city}_测试 {len(prompts)} 条房源", flush=True)
+        if dry_run:
+            print(next(iter(prompts.values())))
+    if dry_run:
+        return True
+    return await run_prepared_zero_shot(
+        prepared, models, results_dir=results_dir, shots=shots, strategy="random",
+        limit=limit, concurrency=concurrency, max_retries=max_retries,
         pause_output_tokens=pause_output_tokens, timeout_seconds=timeout_seconds,
     )
