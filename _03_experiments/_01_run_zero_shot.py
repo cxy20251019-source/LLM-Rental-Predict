@@ -269,7 +269,8 @@ async def run_prepared_zero_shot(prepared, models, *, results_dir=RESULTS_DIR, t
         raise ValueError("limit、Token 阈值和超时必须为正数")
     budget = ConcurrencyBudget((model["name"] for model in models), concurrency)
     initial = "、".join(f"{name}={share}" for name, share in budget.allocations().items())
-    print(f"每模型初始预算 {concurrency}，普通模型硬上限 {MAX_MODEL_CONCURRENCY}，GLM 硬上限 30，"
+    caps = "、".join(f"{name}={cap}" for name, cap in MODEL_CONCURRENCY_CAPS.items())
+    print(f"每模型初始预算 {concurrency}，普通模型硬上限 {MAX_MODEL_CONCURRENCY}，独立硬上限 {caps}，"
           f"本轮总并发预算 {budget.total}（滚动并发、动态重分配）：{initial}", flush=True)
     experiment = "zero_shot" if shots == 0 else f"{strategy}_{shots}_shot"
     log_path = None if test_layout else Path(results_dir) / "logs" / f"{experiment}_failures.jsonl"

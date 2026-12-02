@@ -239,23 +239,24 @@ class TestZeroShot(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_budget_and_hard_model_cap(self):
         self.assertEqual(MAX_MODEL_CONCURRENCY, 80)
-        self.assertEqual(MODEL_CONCURRENCY_CAPS, {"GLM-5.3-Flash": 30})
+        model_caps = {"GPT-5.6-Sol": 30, "GLM-5.3-Flash": 30, "Hy4": 30}
+        self.assertEqual(MODEL_CONCURRENCY_CAPS, model_caps)
         names = [model["name"] for model in MODELS]
-        glm = "GLM-5.3-Flash"
+        release_order = [name for name in names if name not in model_caps] + list(model_caps)
         for initial in (CONCURRENCY, 80):
             budget = zero_shot.ConcurrencyBudget(names, initial)
             self.assertEqual(budget.total, 5 * initial)
-            # Leave GLM last: even all released budget cannot increase it past 30.
-            for name in [n for n in names if n != glm]:
+            for name in release_order:
                 shares = budget.allocations()
-                self.assertLessEqual(shares[glm], 30)
-                self.assertTrue(all(1 <= n <= 80 for n in shares.values()))
-                self.assertEqual(sum(shares.values()), min(budget.total, 30 + 80 * (len(shares) - 1)))
+                limits = {active: model_caps.get(active, MAX_MODEL_CONCURRENCY) for active in shares}
+                for active, share in shares.items():
+                    self.assertLessEqual(share, limits[active])
+                    self.assertGreaterEqual(share, 1)
+                self.assertEqual(sum(shares.values()), min(budget.total, sum(limits.values())))
                 budget.finish(name)
-            self.assertEqual(budget.share(glm), 30)
-        single = zero_shot.ConcurrencyBudget([glm], 80)
-        self.assertEqual(single.share(glm), 30)
-        self.assertEqual(zero_shot.ConcurrencyBudget([glm], 5).share(glm), 5)
+        for name, cap in model_caps.items():
+            self.assertEqual(zero_shot.ConcurrencyBudget([name], 80).share(name), cap)
+            self.assertEqual(zero_shot.ConcurrencyBudget([name], 5).share(name), 5)
         with self.assertRaises(ValueError):
             zero_shot.ConcurrencyBudget(names, 81)
 

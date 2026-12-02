@@ -70,7 +70,11 @@ LLM_TIMEOUT = 60.0  # 单次 API 请求超时（秒）
 RANDOM_SEED = 42
 CONCURRENCY = 30  # 每模型默认初始滚动并发额度
 MAX_MODEL_CONCURRENCY = 80  # 普通模型硬上限；动态重分配也不得超过此值
-MODEL_CONCURRENCY_CAPS = {"GLM-5.3-Flash": 30}  # GLM 独立硬上限
+MODEL_CONCURRENCY_CAPS = {
+    "GPT-5.6-Sol": 30,
+    "GLM-5.3-Flash": 30,
+    "Hy4": 30,
+}
 MAX_RETRIES = 3  # API 首次请求失败后的额外重试次数
 RETRY_BASE_DELAY = 2.0  # API 指数退避：2、4、8 秒
 SAVE_MAX_RETRIES = 3  # Excel 被占用时的额外保存重试次数
