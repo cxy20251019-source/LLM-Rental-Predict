@@ -21,11 +21,15 @@ venv/
 /_05_tests/test_result/**/*.log
 
 # Keep formal result workbooks and SQLite databases trackable.
-# Ignore only transient SQLite sidecars and test databases.
+# Ignore transient SQLite sidecars and default to ignoring test databases.
 /_04_results/**/*.sqlite3-journal
 /_04_results/**/*.sqlite3-wal
 /_04_results/**/*.sqlite3-shm
 /_05_tests/test_result/**/*.sqlite3*
+
+# Keep random few-shot test workbooks and main databases trackable.
+!/_05_tests/test_result/**/random_*_shot.xlsx
+!/_05_tests/test_result/**/random_*_shot.sqlite3
 
 # Export staging and Office owner locks are not formal experiment results.
 /_04_results/.excel_export/
