@@ -54,7 +54,7 @@ MODELS = (
     },
     {
         "name": "Hy4",
-        "model": "hy4",
+        "model": "hy4-flash",
         "api_key_env": "HUNYUAN_API_KEY",
         "base_url_env": "HUNYUAN_BASE_URL",
         "base_url": "https://tokenhub.tencentmaas.com/v1",
